@@ -93,7 +93,7 @@ pub enum End {
     Restart,
 }
 
-/// `splash` plays the start animation, and opens the settings on the first start.
+/// `splash` plays the start animation and then opens the settings window.
 pub fn run(splash: bool) -> Result<End> {
     let config = Config::default();
     let pads: Vec<_> = touchpad::connected()
@@ -151,11 +151,8 @@ pub fn run(splash: bool) -> Result<End> {
         tray.notify(&format!("The settings file could not be opened: {e}"));
     }
 
-    if splash {
-        let first = file.as_ref().is_ok_and(ConfigFile::is_new);
-        if let Err(e) = splash::start(first) {
-            eprintln!("The start animation did not start: {e}");
-        }
+    if splash && let Err(e) = splash::start() {
+        eprintln!("The start animation did not start: {e}");
     }
 
     let mut app = App {

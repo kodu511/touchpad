@@ -22,10 +22,10 @@ You need Windows 10 or 11 on a 64-bit Intel or AMD laptop with a Precision Touch
 1. Download `touchpad.exe` from the [releases page](https://github.com/konik-yt/touchpad/releases).
 2. Move it to a folder where it can stay, because it starts with Windows from there.
 3. Open it. Windows may warn about an unknown publisher, because the file is not signed. Choose More info, then Run anyway.
-4. The logo plays, and the first time the settings window opens after it. Close the window when you are done. The app keeps running.
+4. The logo plays and the settings window opens. Close the window when you are done. The app keeps running.
 5. Look for its icon in the corner of the taskbar. It may be behind the small arrow.
 
-The logo plays each time you open the app, but not when it starts with Windows.
+Open `touchpad.exe` again at any time to get back to the settings. When the app starts with Windows, it stays in the corner of the taskbar.
 
 If Windows has its own one-finger edge scrolling turned on, turn it off. The setting is under Bluetooth & devices, Touchpad, Scroll & zoom.
 

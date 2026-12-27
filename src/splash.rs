@@ -1,9 +1,8 @@
-//! The logo animation that plays when the user starts the app. It runs as its
-//! own process, so all of its memory is free afterwards.
+//! The logo animation that plays when the user starts the app, before the
+//! settings window opens. Both are in one process of their own, so closing the
+//! window frees all of the memory.
 //!
-//! - `touchpad splash` plays it.
-//! - `touchpad splash first` also opens the settings window at the end.
-//! - `touchpad splash 3000,0` plays it on the screen that has this point.
+//! `touchpad splash 3000,0` plays it on the screen that has this point.
 
 use std::process::Command;
 use std::time::{Duration, Instant};
@@ -23,7 +22,6 @@ use crate::{fonts, logo, settings, theme};
 
 /// Shows this window instead of the app.
 pub const ARGUMENT: &str = "splash";
-const FIRST: &str = "first";
 
 /// Sizes in pixels at 100% scaling.
 const WIDTH: f32 = 540.0;
@@ -51,26 +49,20 @@ const BAR_STARTS: [f32; 3] = [0.12, 0.24, 0.36];
 const BAR_TIME: f32 = 0.42;
 const NAME_START: f32 = 0.30;
 const NAME_TIME: f32 = 0.38;
-/// The finished logo stays until here.
-const FADE_OUT: f32 = 1.6;
-const END: f32 = 1.85;
+/// The settings window opens now.
+const END: f32 = 1.6;
 
 /// Starts the animation in its own process.
-pub fn start(first: bool) -> io::Result<()> {
-    let mut command = Command::new(env::current_exe()?);
-    command.arg(ARGUMENT);
-    if first {
-        command.arg(FIRST);
-    }
-    let child = command.spawn()?;
+pub fn start() -> io::Result<()> {
+    let child = Command::new(env::current_exe()?).arg(ARGUMENT).spawn()?;
     // Windows lets only the program that the user started come to the front, so
     // that right is passed on. Without it the window opens behind the others.
     let _ = unsafe { AllowSetForegroundWindow(child.id()) };
     Ok(())
 }
 
+/// Plays the animation, then runs the settings window.
 pub fn run(options: &[String]) -> Result<()> {
-    let first = options.iter().any(|option| option == FIRST);
     let point = options.iter().find_map(|option| {
         let (x, y) = option.split_once(',')?;
         Some(POINT {
@@ -78,15 +70,12 @@ pub fn run(options: &[String]) -> Result<()> {
             y: y.parse().ok()?,
         })
     });
-    let shown = Splash::open(point, first).and_then(|splash| {
-        splash.play(first)?;
-        Ok(splash)
-    });
-    if !first {
-        return shown.map(drop);
-    }
     // A problem with the animation must not keep the settings from opening.
-    let splash = shown
+    let splash = Splash::open(point)
+        .and_then(|splash| {
+            splash.play()?;
+            Ok(splash)
+        })
         .inspect_err(|e| eprintln!("The start animation is not available: {e}"))
         .ok();
     settings::run(splash)
@@ -100,8 +89,7 @@ pub struct Splash {
 
 impl Splash {
     /// Opens on the screen with `point`, or else the one with the cursor.
-    /// `active` makes it the window in front, so the settings can follow it.
-    fn open(point: Option<POINT>, active: bool) -> Result<Self> {
+    fn open(point: Option<POINT>) -> Result<Self> {
         let class = WNDCLASSW {
             lpfnWndProc: Some(on_message),
             lpszClassName: w!("TouchpadSplash"),
@@ -109,10 +97,7 @@ impl Splash {
             ..Default::default()
         };
         // Stays out of the taskbar and Alt+Tab, and lets clicks through.
-        let mut style = WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_TOPMOST;
-        if !active {
-            style |= WS_EX_NOACTIVATE;
-        }
+        let style = WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_TOPMOST;
         let mut info = MONITORINFO {
             cbSize: size_of::<MONITORINFO>() as u32,
             ..Default::default()
@@ -157,9 +142,9 @@ impl Splash {
         }
     }
 
-    /// Returns at the end of the animation. With `stay` the finished logo
-    /// remains until the splash is dropped.
-    fn play(&self, stay: bool) -> Result<()> {
+    /// Returns at the end of the animation. The finished logo remains until
+    /// the splash is dropped.
+    fn play(&self) -> Result<()> {
         fonts::add();
         let (w, h) = size(self.scale);
         let mut canvas = Canvas::new(w, h);
@@ -168,35 +153,26 @@ impl Splash {
         let mut visible = false;
         loop {
             let time = began.elapsed().as_secs_f32();
-            if time >= if stay { FADE_OUT } else { END } {
+            if time >= END {
                 return Ok(());
             }
-            // Without animations the finished logo appears and disappears.
-            let shown = if moving { time } else { FADE_OUT };
+            // Without animations the finished logo appears at once.
+            let shown = if moving { time } else { END };
             canvas.pixels_mut().fill(0);
             draw(&mut canvas, self.scale, shown);
-            canvas.show_faded(self.window, Some(self.corner), opacity(shown))?;
+            canvas.show_faded(self.window, Some(self.corner), (shown / FADE_IN).min(1.0))?;
             if !visible {
                 visible = true;
-                self.bring_up();
+                // The settings can come to the front only if this window did.
+                unsafe {
+                    let _ = ShowWindow(self.window, SW_SHOWNORMAL);
+                    let _ = SetForegroundWindow(self.window);
+                }
             }
             pump();
             // Waits for the next frame of the screen.
             if !moving || unsafe { DwmFlush() }.is_err() {
                 thread::sleep(Duration::from_millis(15));
-            }
-        }
-    }
-
-    fn bring_up(&self) {
-        unsafe {
-            if WINDOW_EX_STYLE(GetWindowLongW(self.window, GWL_EXSTYLE) as u32)
-                .contains(WS_EX_NOACTIVATE)
-            {
-                let _ = ShowWindow(self.window, SW_SHOWNOACTIVATE);
-            } else {
-                let _ = ShowWindow(self.window, SW_SHOWNORMAL);
-                let _ = SetForegroundWindow(self.window);
             }
         }
     }
@@ -235,11 +211,6 @@ fn size(scale: f32) -> (i32, i32) {
         (WIDTH * scale).round() as i32,
         (HEIGHT * scale).round() as i32,
     )
-}
-
-fn opacity(time: f32) -> f32 {
-    let end = 1.0 - (time - FADE_OUT) / (END - FADE_OUT);
-    (time / FADE_IN).min(end).clamp(0.0, 1.0)
 }
 
 /// How far a movement is, from 0 to 1. It starts fast and slows down.
@@ -293,15 +264,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_logo_is_finished_before_it_fades() {
+    fn the_logo_is_finished_before_the_settings_open() {
         for start in BAR_STARTS {
-            assert_eq!(progress(FADE_OUT, start, BAR_TIME), 1.0);
+            assert_eq!(progress(END, start, BAR_TIME), 1.0);
             assert_eq!(progress(start, start, BAR_TIME), 0.0);
         }
-        assert_eq!(progress(FADE_OUT, NAME_START, NAME_TIME), 1.0);
-        assert_eq!(opacity(0.0), 0.0);
-        assert_eq!(opacity(FADE_OUT), 1.0);
-        assert_eq!(opacity(END), 0.0);
+        assert_eq!(progress(END, NAME_START, NAME_TIME), 1.0);
     }
 
     /// Writes frames of the animation to `target/preview`.
@@ -310,10 +278,7 @@ mod tests {
     fn preview() {
         fonts::add();
         std::fs::create_dir_all("target/preview").unwrap();
-        for (scale, times) in [
-            (1.0, &[0.2, 0.35, 0.45, 0.6, FADE_OUT][..]),
-            (2.0, &[FADE_OUT][..]),
-        ] {
+        for (scale, times) in [(1.0, &[0.2, 0.35, 0.45, 0.6, END][..]), (2.0, &[END][..])] {
             let (w, h) = size(scale);
             for time in times {
                 let mut canvas = Canvas::new(w, h);

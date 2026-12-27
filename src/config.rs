@@ -800,8 +800,6 @@ fn set(table: &mut dyn TableLike, key: &str, value: impl Into<Value>) {
 pub struct ConfigFile {
     path: PathBuf,
     modified: Option<SystemTime>,
-    /// Whether opening it created it.
-    new: bool,
 }
 
 impl ConfigFile {
@@ -815,24 +813,15 @@ impl ConfigFile {
         if let Some(folder) = path.parent() {
             fs::create_dir_all(folder)?;
         }
-        let new = match fs::File::create_new(&path) {
-            Ok(mut file) => {
-                io::Write::write_all(&mut file, DEFAULT_FILE.as_bytes())?;
-                true
-            }
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => false,
+        match fs::File::create_new(&path) {
+            Ok(mut file) => io::Write::write_all(&mut file, DEFAULT_FILE.as_bytes())?,
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
             Err(e) => return Err(e),
-        };
+        }
         Ok(Self {
             path,
-            new,
             modified: None,
         })
-    }
-
-    /// Whether `open` had to create the file, as on the first start.
-    pub fn is_new(&self) -> bool {
-        self.new
     }
 
     pub fn path(&self) -> &Path {
@@ -1571,7 +1560,6 @@ mod tests {
         let folder = env::temp_dir().join(format!("touchpad-test-{}", std::process::id()));
         let path = folder.join("config.toml");
         let mut file = ConfigFile::at(path.clone()).unwrap();
-        assert!(file.is_new());
         assert_eq!(file.read_if_changed(), Some(Ok(Config::default())));
         assert_eq!(file.read_if_changed(), None);
 
@@ -1590,7 +1578,7 @@ mod tests {
         file.save(&config).unwrap();
 
         // Opening it again keeps the user's file.
-        assert!(!ConfigFile::at(path.clone()).unwrap().is_new());
+        ConfigFile::at(path.clone()).unwrap();
         assert!(fs::read_to_string(&path).unwrap().contains("both"));
         fs::remove_dir_all(&folder).unwrap();
     }

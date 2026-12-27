@@ -64,16 +64,19 @@ fn main() {
         return;
     }
     if std::env::args().nth(1).as_deref() == Some(splash::ARGUMENT) {
-        if let Err(e) = splash::run(&std::env::args().skip(2).collect::<Vec<_>>()) {
-            eprintln!("The start animation or the settings window could not open: {e}");
-        }
+        open(&std::env::args().skip(2).collect::<Vec<_>>());
         return;
     }
     let Some(running) = claim() else {
-        tell(
-            "touchpad is already running. Look for its icon in the taskbar corner. \
-             To make a recording, choose Quit there first.",
-        );
+        match std::env::args().nth(1).as_deref() {
+            Some(record::ARGUMENT) => tell(
+                "touchpad is already running. To make a recording, choose Quit in the menu of \
+                 its icon in the taskbar corner first.",
+            ),
+            Some(startup::ARGUMENT) => {}
+            // The user looks for the app, so its window opens.
+            _ => open(&[]),
+        }
         return;
     };
     if std::env::args().nth(1).as_deref() == Some(record::ARGUMENT) {
@@ -93,6 +96,13 @@ fn main() {
             }
         }
         Err(e) => tell(&e.message()),
+    }
+}
+
+/// Plays the start animation and shows the settings window until it closes.
+fn open(options: &[String]) {
+    if let Err(e) = splash::run(options) {
+        tell(&format!("The settings window could not open: {e}"));
     }
 }
 
