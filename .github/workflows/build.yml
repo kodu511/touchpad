@@ -59,5 +59,8 @@ jobs:
           path: download
       - name: Create the draft
         run: |
+          # The app reads this file to find and check an update.
+          exe=$(find download -name touchpad.exe)
+          echo "${GITHUB_REF_NAME#v} $(sha256sum "$exe" | cut -d' ' -f1)" > download/update.txt
           files=$(find download -type f)
           gh release create "$GITHUB_REF_NAME" --draft --verify-tag --generate-notes --title "touchpad ${GITHUB_REF_NAME#v}" $files
