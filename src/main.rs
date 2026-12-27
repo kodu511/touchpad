@@ -27,16 +27,17 @@ mod theme;
 mod touchpad;
 mod tray;
 mod typing;
+mod update;
 mod volume;
 
-use windows::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError};
+use windows::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError, HANDLE};
 use windows::Win32::System::Console::{ATTACH_PARENT_PROCESS, AttachConsole};
 use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
 };
 use windows::Win32::UI::WindowsAndMessaging::{MB_ICONINFORMATION, MB_OK, MessageBoxW};
-use windows::core::{HSTRING, w};
+use windows::core::{HSTRING, Owned, w};
 
 fn main() {
     unsafe {
@@ -60,30 +61,40 @@ fn main() {
         }
         return;
     }
-    if is_already_running() {
+    let Some(running) = claim() else {
         tell(
             "touchpad is already running. Look for its icon in the taskbar corner. \
              To make a recording, choose Quit there first.",
         );
         return;
-    }
+    };
     if std::env::args().nth(1).as_deref() == Some(record::ARGUMENT) {
         if let Err(e) = record::run(std::env::args().nth(2), std::env::args().nth(3)) {
             tell(&format!("The recording stopped: {e}"));
         }
         return;
     }
-    if let Err(e) = app::run() {
-        tell(&e.message());
+    match app::run() {
+        Ok(app::End::Quit) => {}
+        Ok(app::End::Restart) => {
+            // The new copy refuses to start while this one holds the name.
+            drop(running);
+            if let Err(e) = update::restart() {
+                tell(&format!("The new version could not start: {e}"));
+            }
+        }
+        Err(e) => tell(&e.message()),
     }
 }
 
-/// Two copies would apply every slide twice. Windows releases the name when
-/// the process exits.
-fn is_already_running() -> bool {
+/// Two copies would apply every slide twice, so the first one holds a name.
+/// Returns `None` if another copy has it.
+fn claim() -> Option<Owned<HANDLE>> {
     unsafe {
-        CreateMutexW(None, false, w!("Local\\touchpad-edge-gestures")).is_ok()
-            && GetLastError() == ERROR_ALREADY_EXISTS
+        let name = CreateMutexW(None, false, w!("Local\\touchpad-edge-gestures"));
+        let taken = GetLastError() == ERROR_ALREADY_EXISTS;
+        let name = Owned::new(name.ok()?);
+        (!taken).then_some(name)
     }
 }
 

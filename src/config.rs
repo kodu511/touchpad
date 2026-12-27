@@ -24,6 +24,7 @@ pub struct Config {
     disabled_apps: Vec<String>,
     pub level_bar: bool,
     pub start_with_windows: bool,
+    pub check_for_updates: bool,
     pub left: EdgeSettings,
     pub right: EdgeSettings,
     pub bottom: EdgeSettings,
@@ -470,6 +471,7 @@ impl Default for Config {
             disabled_apps: Vec::new(),
             level_bar: true,
             start_with_windows: true,
+            check_for_updates: true,
             left: EdgeSettings::new(Action::Volume),
             right: EdgeSettings::new(Action::Brightness),
             bottom: EdgeSettings::new(Action::VideoSeek),
@@ -669,6 +671,7 @@ impl Config {
         }
         set(root, "level_bar", self.level_bar);
         set(root, "start_with_windows", self.start_with_windows);
+        set(root, "check_for_updates", self.check_for_updates);
         for (edge, name) in EDGES {
             let item = root.entry(name).or_insert(Item::Table(Table::new()));
             let table = item.as_table_like_mut().ok_or("an edge is not a table")?;
@@ -926,6 +929,7 @@ mod tests {
                     disabled_apps: Vec::new(),
                     level_bar: false,
                     start_with_windows: false,
+                    check_for_updates: false,
                     left: edge.clone(),
                     right: edge.clone(),
                     bottom: edge.clone(),

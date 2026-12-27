@@ -35,6 +35,8 @@ const CANCEL_SILENCE: Duration = Duration::from_secs(3);
 const WM_QUIT_APP: u32 = WM_APP;
 /// Sent by the tray when the settings window saved a change.
 const WM_RELOAD: u32 = WM_APP + 1;
+/// Sent by the tray when an update is in place.
+const WM_RESTART: u32 = WM_APP + 2;
 const WATCHDOG: usize = 1;
 const WATCHDOG_MS: u32 = 100;
 /// Takes the click hook away once the taps no longer need it.
@@ -84,7 +86,14 @@ struct App {
     slowest_update: Duration,
 }
 
-pub fn run() -> Result<()> {
+/// Why the app stopped.
+pub enum End {
+    Quit,
+    /// An update replaced the `.exe`.
+    Restart,
+}
+
+pub fn run() -> Result<End> {
     let config = Config::default();
     let pads: Vec<_> = touchpad::connected()
         .into_iter()
@@ -133,6 +142,7 @@ pub fn run() -> Result<()> {
         let message = match request {
             Request::Quit => WM_QUIT_APP,
             Request::ReloadSettings => WM_RELOAD,
+            Request::Restart => WM_RESTART,
         };
         let _ = unsafe { PostMessageW(Some(window), message, WPARAM(0), LPARAM(0)) };
     });
@@ -173,11 +183,12 @@ pub fn run() -> Result<()> {
             WM_TIMER if message.wParam.0 == CLICK_WATCH => app.on_click_watch(),
             WM_RELOAD => app.reload_settings(),
             WM_QUIT_APP => break,
+            WM_RESTART => return Ok(End::Restart),
             _ => {}
         }
         unsafe { DispatchMessageW(&message) };
     }
-    Ok(())
+    Ok(End::Quit)
 }
 
 impl App {
@@ -284,6 +295,7 @@ impl App {
             Some(Ok(config)) => {
                 self.config = config;
                 self.update_startup();
+                self.tray.check_for_updates(self.config.check_for_updates);
                 println!("Settings loaded.");
             }
             Some(Err(e)) => self

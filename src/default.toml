@@ -10,6 +10,10 @@ level_bar = true
 # Starts the app when you sign in to Windows.
 start_with_windows = true
 
+# Looks for a new version on GitHub every 4 hours and downloads it. It is
+# installed when you restart or quit the app.
+check_for_updates = true
+
 # Each edge takes these settings:
 #
 # action       "volume", "brightness", "video-seek", "track", "scroll", "zoom",
