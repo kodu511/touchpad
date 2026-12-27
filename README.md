@@ -36,9 +36,15 @@ Click the taskbar icon and choose Settings to change:
 - what a tap on each edge and corner does
 - whether brightness controls the laptop screen, an external monitor or both
 - what the edges and corners do in one program, and the programs where gestures are off, such as games
-- the level bar on the screen, and starting with Windows
+- the level bar on the screen, starting with Windows, and checking for updates
 
 Changes work on the next touch. The settings are saved in `%APPDATA%\touchpad\config.toml`, which you can also edit by hand.
+
+### Updates
+
+The app looks for a new version once a day and shows a notification when there is one. Click the notification, or choose Update in the taskbar icon's menu, to install it. The app downloads the new `touchpad.exe`, compares its SHA-256 checksum with the one in the release, replaces the old file and starts again. Your settings stay.
+
+Choose Check for updates in the menu to look right away. To stop the daily check, turn off Check for updates in the settings. Versions before 0.3.0 cannot update themselves, so download 0.3.0 by hand.
 
 ### Finding a spot in a video
 
@@ -95,7 +101,7 @@ The app has been tested on one laptop, a Lenovo 83F5. If it does not work on you
 
 ## Privacy
 
-The app makes no network connections and collects nothing. It notices that a key was pressed, so it can ignore palms while you type, but it never reads which key.
+The app collects nothing. It connects only to GitHub, once a day to look for a new version, and to download one when you choose to. You can turn the daily check off in the settings. It notices that a key was pressed, so it can ignore palms while you type, but it never reads which key.
 
 ## Remove
 
