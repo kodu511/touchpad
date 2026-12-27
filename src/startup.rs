@@ -13,7 +13,8 @@ use windows::core::{HSTRING, PCWSTR, w};
 const RUN: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
 const NAME: PCWSTR = w!("touchpad");
 
-/// Windows starts the app with this, so the app knows that the user did not.
+/// Windows and an update start the app with this, so the app knows that the
+/// user did not open it.
 pub const ARGUMENT: &str = "startup";
 
 /// Writes the current path each time, because the user can move the `.exe`.

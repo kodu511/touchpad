@@ -59,7 +59,7 @@ fn with_state<T>(run: impl FnOnce(&mut State) -> T) -> Option<T> {
 }
 
 /// Closes `splash` once the window is open, and opens on the same screen.
-pub fn run(splash: Option<Splash>) -> Result<()> {
+pub fn run(mut splash: Option<Splash>) -> Result<()> {
     if let Ok(open) = unsafe { FindWindowW(CLASS, None) } {
         unsafe {
             let _ = ShowWindow(open, SW_RESTORE);
@@ -68,7 +68,7 @@ pub fn run(splash: Option<Splash>) -> Result<()> {
         return Ok(());
     }
     let mut file = ConfigFile::open()?;
-    let Some(config) = load(&mut file)? else {
+    let Some(config) = load(&mut file, &mut splash)? else {
         return Ok(());
     };
     fonts::add();
@@ -105,7 +105,7 @@ pub fn run(splash: Option<Splash>) -> Result<()> {
 }
 
 /// Returns `None` if the user wants to repair a broken file by hand.
-fn load(file: &mut ConfigFile) -> Result<Option<Config>> {
+fn load(file: &mut ConfigFile, splash: &mut Option<Splash>) -> Result<Option<Config>> {
     let mistake = match file.read_if_changed() {
         Some(Ok(config)) => return Ok(Some(config)),
         Some(Err(mistake)) => mistake,
@@ -115,12 +115,14 @@ fn load(file: &mut ConfigFile) -> Result<Option<Config>> {
         "The settings file has a mistake.\n\n{mistake}\n\nStart over with the default settings? \
          The old file is kept as config.old.toml. Choose No to correct the file in Notepad."
     );
+    // It would cover the message.
+    drop(splash.take());
     let answer = unsafe {
         MessageBoxW(
             None,
             &HSTRING::from(text),
             w!("touchpad"),
-            MB_YESNO | MB_ICONWARNING,
+            MB_YESNO | MB_ICONWARNING | MB_SETFOREGROUND | MB_TOPMOST,
         )
     };
     if answer == IDYES {

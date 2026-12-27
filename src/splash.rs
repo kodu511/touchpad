@@ -15,13 +15,14 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::WindowsAndMessaging::*;
-use windows::core::{Result, w};
+use windows::core::{PCWSTR, Result, w};
 
 use crate::canvas::{Align, Canvas, Rect, Style};
 use crate::{fonts, logo, settings, theme};
 
 /// Shows this window instead of the app.
 pub const ARGUMENT: &str = "splash";
+const CLASS: PCWSTR = w!("TouchpadSplash");
 
 /// Sizes in pixels at 100% scaling.
 const WIDTH: f32 = 540.0;
@@ -61,8 +62,12 @@ pub fn start() -> io::Result<()> {
     Ok(())
 }
 
-/// Plays the animation, then runs the settings window.
+/// Plays the animation, then runs the settings window. Does nothing while
+/// another copy plays it, because that one opens the window.
 pub fn run(options: &[String]) -> Result<()> {
+    if unsafe { FindWindowW(CLASS, None) }.is_ok() {
+        return Ok(());
+    }
     let point = options.iter().find_map(|option| {
         let (x, y) = option.split_once(',')?;
         Some(POINT {
@@ -72,13 +77,20 @@ pub fn run(options: &[String]) -> Result<()> {
     });
     // A problem with the animation must not keep the settings from opening.
     let splash = Splash::open(point)
-        .and_then(|splash| {
-            splash.play()?;
-            Ok(splash)
-        })
+        .and_then(|splash| Ok((splash.play()?, splash)))
         .inspect_err(|e| eprintln!("The start animation is not available: {e}"))
         .ok();
-    settings::run(splash)
+    match splash {
+        Some((End::Closed, _)) => Ok(()),
+        Some((End::Finished, splash)) => settings::run(Some(splash)),
+        None => settings::run(None),
+    }
+}
+
+enum End {
+    Finished,
+    /// The user pressed Alt+F4.
+    Closed,
 }
 
 pub struct Splash {
@@ -92,7 +104,7 @@ impl Splash {
     fn open(point: Option<POINT>) -> Result<Self> {
         let class = WNDCLASSW {
             lpfnWndProc: Some(on_message),
-            lpszClassName: w!("TouchpadSplash"),
+            lpszClassName: CLASS,
             hCursor: unsafe { LoadCursorW(None, IDC_ARROW)? },
             ..Default::default()
         };
@@ -112,9 +124,11 @@ impl Splash {
             let monitor = MonitorFromPoint(point, MONITOR_DEFAULTTOPRIMARY);
             GetMonitorInfoW(monitor, &mut info).ok()?;
             GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi, &mut unused)?;
-            let scale = dpi as f32 / 96.0;
-            let (w, h) = size(scale);
             let area = info.rcWork;
+            let scale = (dpi as f32 / 96.0)
+                .min((area.right - area.left) as f32 / WIDTH)
+                .min((area.bottom - area.top) as f32 / HEIGHT);
+            let (w, h) = size(scale);
             let corner = POINT {
                 x: (area.left + area.right - w) / 2,
                 y: (area.top + area.bottom - h) / 2,
@@ -144,7 +158,7 @@ impl Splash {
 
     /// Returns at the end of the animation. The finished logo remains until
     /// the splash is dropped.
-    fn play(&self) -> Result<()> {
+    fn play(&self) -> Result<End> {
         fonts::add();
         let (w, h) = size(self.scale);
         let mut canvas = Canvas::new(w, h);
@@ -154,7 +168,7 @@ impl Splash {
         loop {
             let time = began.elapsed().as_secs_f32();
             if time >= END {
-                return Ok(());
+                return Ok(End::Finished);
             }
             // Without animations the finished logo appears at once.
             let shown = if moving { time } else { END };
@@ -170,9 +184,17 @@ impl Splash {
                 }
             }
             pump();
-            // Waits for the next frame of the screen.
-            if !moving || unsafe { DwmFlush() }.is_err() {
-                thread::sleep(Duration::from_millis(15));
+            if !unsafe { IsWindow(Some(self.window)) }.as_bool() {
+                return Ok(End::Closed);
+            }
+            // Waits for the next frame of the screen. It does not wait while
+            // the screen is off or locked.
+            let wait = Instant::now();
+            let waited = moving
+                && unsafe { DwmFlush() }.is_ok()
+                && wait.elapsed() > Duration::from_micros(200);
+            if !waited {
+                thread::sleep(Duration::from_millis(5));
             }
         }
     }
