@@ -24,6 +24,11 @@ jobs:
         run: |
           rustup toolchain install $env:RUST_VERSION --profile minimal --component rustfmt,clippy
           rustup default $env:RUST_VERSION
+      # Keeps the compiled libraries between runs. A release is always built from scratch.
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: github.ref_type != 'tag'
+        with:
+          cache-bin: false
       - run: cargo fmt --check
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo test --locked
