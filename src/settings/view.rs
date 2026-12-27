@@ -118,6 +118,7 @@ pub enum Id {
     Screen(Screen),
     LevelBar,
     Startup,
+    Updates,
     General,
     Close,
 }
@@ -707,8 +708,9 @@ impl View {
                 let place = rect(40.0 + i as f32 * 102.0, 455.0, 96.0, 38.0);
                 all.push((Id::Screen(screen), place));
             }
-            all.push((Id::LevelBar, rect(380.0, 446.0, 300.0, 38.0)));
-            all.push((Id::Startup, rect(380.0, 496.0, 300.0, 38.0)));
+            all.push((Id::LevelBar, rect(380.0, 434.0, 300.0, 38.0)));
+            all.push((Id::Startup, rect(380.0, 482.0, 300.0, 38.0)));
+            all.push((Id::Updates, rect(380.0, 530.0, 300.0, 38.0)));
         } else if self.page() == Page::Tap {
             for (i, tile) in Tile::ALL.into_iter().enumerate() {
                 all.push((Id::Tap(tile), tile_place(i)));
@@ -1265,6 +1267,10 @@ impl View {
             Id::Startup => {
                 let on = self.config.start_with_windows;
                 p.toggle("Start with Windows", on, place, hover);
+            }
+            Id::Updates => {
+                let on = self.config.check_for_updates;
+                p.toggle("Check for updates", on, place, hover);
             }
             Id::Forward | Id::Back => {
                 let (shortcut, reversed) = if id == Id::Forward {

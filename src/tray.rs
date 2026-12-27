@@ -10,13 +10,14 @@ use std::thread;
 
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::UI::Shell::{
-    NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_WARNING, NIM_ADD, NIM_DELETE, NIM_MODIFY,
-    NOTIFY_ICON_MESSAGE, NOTIFYICONDATAW, Shell_NotifyIconW,
+    NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIIF_WARNING, NIM_ADD, NIM_DELETE,
+    NIM_MODIFY, NIN_BALLOONUSERCLICK, NOTIFY_ICON_MESSAGE, NOTIFYICONDATAW, Shell_NotifyIconW,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
-use windows::core::{PCWSTR, Result, w};
+use windows::core::{HSTRING, PCWSTR, Result, w};
 
 use crate::canvas::{Canvas, Rect};
+use crate::update::{News, Status, Updater};
 use crate::{settings, theme};
 
 const ICON_ID: u32 = 1;
@@ -24,16 +25,20 @@ const ICON_ID: u32 = 1;
 const WM_ICON: u32 = WM_APP;
 const WM_NOTIFY_USER: u32 = WM_APP + 1;
 const WM_SETTINGS_CHANGED: u32 = WM_APP + 2;
+const WM_UPDATED: u32 = WM_APP + 3;
 const CLASS: PCWSTR = w!("TouchpadTray");
 
 const SETTINGS: usize = 1;
 const PAUSE: usize = 2;
 const QUIT: usize = 3;
+const UPDATE: usize = 4;
 
 /// What the tray asks the app to do.
 pub enum Request {
     Quit,
     ReloadSettings,
+    /// An update replaced the `.exe`.
+    Restart,
 }
 
 /// Called by the settings window, which is another process. Without this the
@@ -48,8 +53,40 @@ pub fn settings_changed() {
 
 struct Shared {
     paused: AtomicBool,
-    /// Text waiting to appear as a notification.
-    notice: Mutex<String>,
+    /// The notification to show next, or the one shown last.
+    notice: Mutex<Notice>,
+    check_for_updates: Arc<AtomicBool>,
+}
+
+#[derive(Default)]
+struct Notice {
+    text: String,
+    kind: Kind,
+}
+
+#[derive(Default, Clone, Copy, PartialEq)]
+enum Kind {
+    #[default]
+    Warning,
+    Info,
+    /// A click on the notification installs the update.
+    Update,
+}
+
+impl Shared {
+    fn show(&self, window: isize, text: &str, kind: Kind) {
+        eprintln!("{text}");
+        *self.notice.lock().unwrap() = Notice {
+            text: text.to_string(),
+            kind,
+        };
+        post(window, WM_NOTIFY_USER);
+    }
+}
+
+fn post(window: isize, message: u32) {
+    let window = HWND(window as _);
+    let _ = unsafe { PostMessageW(Some(window), message, WPARAM(0), LPARAM(0)) };
 }
 
 pub struct Tray {
@@ -62,19 +99,25 @@ impl Tray {
     pub fn spawn(tell: impl Fn(Request) + Send + 'static) -> Self {
         let shared = Arc::new(Shared {
             paused: AtomicBool::new(false),
-            notice: Mutex::new(String::new()),
+            notice: Mutex::default(),
+            check_for_updates: Arc::default(),
         });
         let tray_shared = shared.clone();
         let (sender, receiver) = mpsc::channel();
         thread::spawn(move || {
             STATE.set(Some(State {
-                shared: tray_shared,
+                shared: tray_shared.clone(),
                 tell: Box::new(tell),
+                updater: None,
                 icon: HICON::default(),
                 taskbar_created: unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) },
             }));
             match create_window() {
-                Ok(window) => sender.send(window.0 as isize).unwrap(),
+                Ok(window) => {
+                    let updater = updater(window.0 as isize, tray_shared);
+                    with_state(|state| state.updater = Some(updater));
+                    sender.send(window.0 as isize).unwrap();
+                }
                 Err(e) => {
                     eprintln!("The tray icon is not available: {e}");
                     return;
@@ -97,18 +140,42 @@ impl Tray {
 
     /// Shows a warning, for example about a mistake in the settings file.
     pub fn notify(&self, text: &str) {
-        eprintln!("{text}");
-        *self.shared.notice.lock().unwrap() = text.to_string();
-        if let Some(window) = self.window {
-            let window = HWND(window as _);
-            let _ = unsafe { PostMessageW(Some(window), WM_NOTIFY_USER, WPARAM(0), LPARAM(0)) };
+        match self.window {
+            Some(window) => self.shared.show(window, text, Kind::Warning),
+            None => eprintln!("{text}"),
         }
     }
+
+    pub fn check_for_updates(&self, enabled: bool) {
+        let setting = &self.shared.check_for_updates;
+        setting.store(enabled, Ordering::Relaxed);
+    }
+}
+
+fn updater(window: isize, shared: Arc<Shared>) -> Updater {
+    let enabled = shared.check_for_updates.clone();
+    let updater = Updater::new(move |news| match news {
+        News::Available(version) => shared.show(
+            window,
+            &format!("Version {version} is available. Click here to install it."),
+            Kind::Update,
+        ),
+        News::Current => shared.show(window, "You have the newest version.", Kind::Info),
+        News::Failed(text) => shared.show(window, &text, Kind::Warning),
+        News::Installed => post(window, WM_UPDATED),
+    });
+    // A build made while developing must not offer to replace itself.
+    if !cfg!(debug_assertions) {
+        updater.watch(enabled);
+    }
+    updater
 }
 
 struct State {
     shared: Arc<Shared>,
     tell: Box<dyn Fn(Request)>,
+    /// Set right after the window exists.
+    updater: Option<Updater>,
     icon: HICON,
     /// Explorer broadcasts this message after it restarts.
     taskbar_created: u32,
@@ -162,12 +229,23 @@ extern "system" fn on_message(
                 // The state is not borrowed here, because the menu runs its
                 // own message loop that can call this function again.
                 let paused = with_state(|s| s.shared.paused.load(Ordering::Relaxed));
-                let choice = open_menu(window, paused == Some(true));
-                with_state(|state| state.run(window, choice));
+                let status = with_state(|s| s.updater.as_ref().map(Updater::status)).flatten();
+                let status = status.unwrap_or(Status::Idle);
+                let choice = open_menu(window, paused == Some(true), status);
+                with_state(|state| state.run(window, choice, status));
+            } else if lparam.0 as u32 == NIN_BALLOONUSERCLICK {
+                with_state(|state| {
+                    if state.shared.notice.lock().unwrap().kind == Kind::Update {
+                        state.updater.iter().for_each(Updater::install);
+                    }
+                });
             }
         }
         WM_NOTIFY_USER => {
             with_state(|state| state.show_notice(window));
+        }
+        WM_UPDATED => {
+            with_state(|state| state.close(window, Request::Restart));
         }
         WM_SETTINGS_CHANGED => {
             with_state(|state| (state.tell)(Request::ReloadSettings));
@@ -188,7 +266,12 @@ extern "system" fn on_message(
 }
 
 /// Returns the chosen item, or 0 if the user closed the menu.
-fn open_menu(window: HWND, paused: bool) -> usize {
+fn open_menu(window: HWND, paused: bool, status: Status) -> usize {
+    let (update, enabled) = match status {
+        Status::Idle => ("Check for updates".to_string(), MF_ENABLED),
+        Status::Busy => ("Updating".to_string(), MF_GRAYED),
+        Status::Available(version) => (format!("Update to {version}"), MF_ENABLED),
+    };
     let checked = if paused { MF_CHECKED } else { MF_UNCHECKED };
     let mut cursor = POINT::default();
     unsafe {
@@ -198,6 +281,7 @@ fn open_menu(window: HWND, paused: bool) -> usize {
         let _ = AppendMenuW(menu, MF_STRING, SETTINGS, w!("Settings"));
         let _ = AppendMenuW(menu, MF_STRING | checked, PAUSE, w!("Pause"));
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
+        let _ = AppendMenuW(menu, MF_STRING | enabled, UPDATE, &HSTRING::from(update));
         let _ = AppendMenuW(menu, MF_STRING, QUIT, w!("Quit"));
         let _ = GetCursorPos(&mut cursor);
         // Without this the menu stays open when the user clicks elsewhere.
@@ -210,20 +294,31 @@ fn open_menu(window: HWND, paused: bool) -> usize {
 }
 
 impl State {
-    fn run(&mut self, window: HWND, choice: usize) {
+    /// `status` is what the menu showed.
+    fn run(&mut self, window: HWND, choice: usize, status: Status) {
         match choice {
             SETTINGS => self.open_settings(),
             PAUSE => {
                 self.shared.paused.fetch_xor(true, Ordering::Relaxed);
                 self.update_icon(window, NIM_MODIFY);
             }
-            QUIT => {
-                let data = self.data(window);
-                let _ = unsafe { Shell_NotifyIconW(NIM_DELETE, &data) };
-                (self.tell)(Request::Quit);
+            UPDATE => {
+                if let Some(updater) = &self.updater {
+                    match status {
+                        Status::Available(_) => updater.install(),
+                        _ => updater.check_now(),
+                    }
+                }
             }
+            QUIT => self.close(window, Request::Quit),
             _ => {}
         }
+    }
+
+    fn close(&self, window: HWND, request: Request) {
+        let data = self.data(window);
+        let _ = unsafe { Shell_NotifyIconW(NIM_DELETE, &data) };
+        (self.tell)(request);
     }
 
     /// The window is its own process, so closing it frees all of its memory.
@@ -270,9 +365,13 @@ impl State {
     fn show_notice(&self, window: HWND) {
         let mut data = self.data(window);
         data.uFlags = NIF_INFO;
-        data.dwInfoFlags = NIIF_WARNING;
+        let notice = self.shared.notice.lock().unwrap();
+        data.dwInfoFlags = match notice.kind {
+            Kind::Warning => NIIF_WARNING,
+            Kind::Info | Kind::Update => NIIF_INFO,
+        };
         copy_text("touchpad", &mut data.szInfoTitle);
-        copy_text(&self.shared.notice.lock().unwrap(), &mut data.szInfo);
+        copy_text(&notice.text, &mut data.szInfo);
         let _ = unsafe { Shell_NotifyIconW(NIM_MODIFY, &data) };
     }
 }
