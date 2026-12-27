@@ -74,9 +74,11 @@ pub enum Status {
 pub struct Updater(Arc<Shared>);
 
 struct Shared {
-    /// The version that waits in `new_file`.
+    /// The version that waits in `new_file`. Whoever changes the files next to
+    /// the `.exe` holds this lock, so a slow network never holds it.
     ready: Mutex<Option<Version>>,
-    busy: AtomicBool,
+    /// Held during a check.
+    checking: Mutex<()>,
     tell: Box<dyn Fn(News) + Send + Sync>,
 }
 
@@ -85,19 +87,21 @@ impl Updater {
     pub fn new(tell: impl Fn(News) + Send + Sync + 'static) -> Self {
         Self(Arc::new(Shared {
             ready: Mutex::new(None),
-            busy: AtomicBool::new(false),
+            checking: Mutex::new(()),
             tell: Box::new(tell),
         }))
     }
 
     pub fn status(&self) -> Status {
-        if self.0.busy.load(Ordering::Relaxed) {
-            return Status::Busy;
-        }
-        match *self.0.ready.lock().unwrap() {
+        match self.ready() {
             Some(version) => Status::Ready(version),
+            None if self.0.checking.try_lock().is_err() => Status::Busy,
             None => Status::Idle,
         }
+    }
+
+    fn ready(&self) -> Option<Version> {
+        *self.0.ready.lock().unwrap()
     }
 
     /// Looks for a release every few hours while `enabled` is true.
@@ -105,14 +109,17 @@ impl Updater {
         let updater = self.clone();
         thread::spawn(move || {
             thread::sleep(FIRST_CHECK);
-            updater.alone(|| updater.clean_up());
+            updater.clean_up();
             loop {
                 if enabled.load(Ordering::Relaxed) {
+                    let before = updater.ready();
                     // Offline is normal for a laptop, so failures stay quiet.
-                    match updater.alone(|| updater.check()) {
-                        Some(Ok(Some(version))) => (updater.0.tell)(News::Ready(version)),
-                        Some(Err(e)) => eprintln!("Could not check for updates: {e}"),
-                        _ => {}
+                    match updater.check() {
+                        Ok(Some(version)) if before != Some(version) => {
+                            (updater.0.tell)(News::Ready(version));
+                        }
+                        Ok(_) => {}
+                        Err(e) => eprintln!("Could not check for updates: {e}"),
                     }
                 }
                 thread::sleep(EVERY);
@@ -124,46 +131,43 @@ impl Updater {
     pub fn check_now(&self) {
         let updater = self.clone();
         thread::spawn(move || {
-            let news = match updater.alone(|| updater.check()) {
-                // Another check is running, and it tells the user what it finds.
-                None => return,
-                Some(Err(e)) => News::Failed(format!("The update failed. {e}")),
-                Some(Ok(_)) => match updater.status() {
-                    Status::Ready(version) => News::Ready(version),
-                    _ => News::Current,
-                },
-            };
-            (updater.0.tell)(news);
+            (updater.0.tell)(match updater.check() {
+                Ok(Some(version)) => News::Ready(version),
+                Ok(None) => News::Current,
+                Err(e) => News::Failed(format!("The update failed. {e}")),
+            });
         });
     }
 
     /// Puts the downloaded release in place. Returns false if there is none.
+    /// After a failure the next check downloads it again.
     pub fn install(&self) -> io::Result<bool> {
-        let install = || {
-            if self.0.ready.lock().unwrap().is_none() {
-                return Ok(false);
-            }
-            swap(&env::current_exe()?).map(|()| true)
-        };
-        self.alone(install).unwrap_or(Ok(false))
+        let mut ready = self.0.ready.lock().unwrap();
+        if ready.take().is_none() {
+            return Ok(false);
+        }
+        swap(&env::current_exe()?)?;
+        Ok(true)
     }
 
-    /// Downloads a newer release. Returns its version if it is new since the
-    /// last check.
+    /// Downloads a newer release if there is one. Returns the version that is
+    /// ready to install.
     fn check(&self) -> Result<Option<Version>, String> {
+        let _checking = self.0.checking.lock().unwrap();
         let release = latest()?;
-        let ready = *self.0.ready.lock().unwrap();
+        let ready = self.ready();
         if release.version <= ready.unwrap_or(Version::current()) {
-            return Ok(None);
+            return Ok(ready);
         }
         let program = download(&release)?;
-        // The file of an earlier download is not whole while this one is written.
-        *self.0.ready.lock().unwrap() = None;
+        let mut ready = self.0.ready.lock().unwrap();
+        // If saving fails, the file is not whole.
+        *ready = None;
         env::current_exe()
             .and_then(|current| save(&new_file(&current), &program))
             .map_err(|e| format!("The new version could not be saved: {e}"))?;
-        *self.0.ready.lock().unwrap() = Some(release.version);
-        Ok(Some(release.version))
+        *ready = Some(release.version);
+        Ok(*ready)
     }
 
     /// Deletes what earlier updates left. The old `.exe` was still running when
@@ -172,20 +176,11 @@ impl Updater {
         let Ok(current) = env::current_exe() else {
             return;
         };
+        let ready = self.0.ready.lock().unwrap();
         let _ = fs::remove_file(old_file(&current));
-        if self.0.ready.lock().unwrap().is_none() {
+        if ready.is_none() {
             let _ = fs::remove_file(new_file(&current));
         }
-    }
-
-    /// Returns `None` if other work is in progress.
-    fn alone<T>(&self, work: impl FnOnce() -> T) -> Option<T> {
-        if self.0.busy.swap(true, Ordering::Acquire) {
-            return None;
-        }
-        let result = work();
-        self.0.busy.store(false, Ordering::Release);
-        Some(result)
     }
 }
 
@@ -418,11 +413,19 @@ mod tests {
     }
 
     #[test]
-    fn only_one_job_runs_at_a_time() {
+    fn a_running_check_does_not_hide_or_block_a_ready_update() {
         let updater = Updater::new(|_| {});
-        assert_eq!(updater.alone(|| updater.alone(|| ())), Some(None));
-        assert_eq!(updater.alone(|| 1), Some(1));
+        assert!(matches!(updater.status(), Status::Idle));
+        let checking = updater.0.checking.lock().unwrap();
+        assert!(matches!(updater.status(), Status::Busy));
         assert!(!updater.install().unwrap(), "nothing was downloaded");
+        *updater.0.ready.lock().unwrap() = Some(Version(9, 0, 0));
+        assert!(matches!(updater.status(), Status::Ready(_)));
+        // There is no new file here, so it fails, and can be downloaded again.
+        assert!(updater.install().is_err());
+        assert!(matches!(updater.status(), Status::Busy));
+        drop(checking);
+        assert!(matches!(updater.status(), Status::Idle));
     }
 
     /// Downloads the newest release and checks it, without installing it.
