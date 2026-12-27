@@ -47,7 +47,7 @@ Changes work on the next touch. The settings are saved in `%APPDATA%\touchpad\co
 
 The app looks for a new version a minute after it starts and then every 4 hours. It downloads a new version in the background, compares its SHA-256 checksum with the one in the release, and shows a notification. Click the notification, or choose Restart to update in the taskbar icon's menu. If you do neither, the update installs the next time you choose Quit. Your settings stay.
 
-Choose Check for updates in the menu to look right away. To stop the automatic check, turn off Check for updates in the settings. Versions before 0.3.0 cannot update themselves, so download 0.3.0 by hand.
+Choose Check for updates in the menu to look right away. To stop the automatic check, turn off Check for updates in the settings. Versions before 0.3.0 cannot update themselves, so download the newest version by hand.
 
 ### Finding a spot in a video
 
