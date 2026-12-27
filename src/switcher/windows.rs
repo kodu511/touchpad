@@ -98,9 +98,7 @@ pub fn picture<T>(
     if unsafe { IsIconic(hwnd) }.as_bool() || ask(hwnd, WM_NULL, 0, 200).is_none() {
         return None;
     }
-    let mut protection = 0;
-    unsafe { GetWindowDisplayAffinity(hwnd, &mut protection) }.ok()?;
-    if protection != WDA_NONE.0 {
+    if !can_capture(window) {
         return None;
     }
 
@@ -533,7 +531,13 @@ fn crop(window: RECT, visible: RECT) -> Option<RECT> {
 }
 
 /// The size that fits into `limit` with the same shape, but never a larger one.
-fn fit((width, height): (u32, u32), limit: (u32, u32)) -> (u32, u32) {
+pub(super) fn can_capture(window: &Window) -> bool {
+    let mut protection = 0;
+    unsafe { GetWindowDisplayAffinity(window.hwnd(), &mut protection) }.is_ok()
+        && protection == WDA_NONE.0
+}
+
+pub(super) fn fit((width, height): (u32, u32), limit: (u32, u32)) -> (u32, u32) {
     let (w, h) = (f64::from(width), f64::from(height));
     let scale = (f64::from(limit.0) / w)
         .min(f64::from(limit.1) / h)

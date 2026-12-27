@@ -12,6 +12,7 @@ use crate::external::External;
 use crate::gesture::{Corner, Edge, Spot};
 use crate::keys;
 use crate::level::Slider;
+use crate::live_switcher;
 use crate::media::Media;
 use crate::switcher::Switcher;
 use crate::volume::Volume;
@@ -41,6 +42,7 @@ pub struct Actions {
     external: Slider,
     media: Media,
     switcher: Switcher,
+    live_switcher: Option<live_switcher::Switcher>,
     bar: Bar,
     slide: Option<Slide>,
 }
@@ -63,6 +65,7 @@ enum Kind {
     Scroll { horizontal: bool, steps: Steps },
     Zoom { steps: Steps },
     Windows,
+    LiveWindows { steps: Steps },
 }
 
 struct KeyPair {
@@ -96,14 +99,21 @@ impl Actions {
                 move |forward| bar.no_track(forward),
             ),
             switcher: Switcher::spawn(),
+            live_switcher: None,
             bar,
             slide: None,
         }
     }
 
     /// Prepares the window switcher if the pending touch could start it.
-    pub fn prepare(&self, config: &Config, edges: [Option<Edge>; 2]) {
-        if needs_switcher(config, edges) {
+    pub fn prepare(&mut self, config: &Config, edges: [Option<Edge>; 2]) {
+        if !needs_switcher(config, edges) {
+            return;
+        }
+        if config.live_switcher {
+            self.live_switcher
+                .get_or_insert_with(live_switcher::Switcher::start);
+        } else {
             self.switcher.prepare();
         }
     }
@@ -165,6 +175,15 @@ impl Actions {
                 steps: Steps::new(STEP_MM / f64::from(keys::NOTCH)),
             },
             Action::Zoom => Kind::Zoom { steps },
+            Action::Windows if config.live_switcher => {
+                self.bar.begin(edge, None);
+                self.live_switcher
+                    .get_or_insert_with(live_switcher::Switcher::start)
+                    .open();
+                Kind::LiveWindows {
+                    steps: Steps::new(WINDOW_MM),
+                }
+            }
             Action::Windows => {
                 self.bar.begin(edge, None);
                 self.switcher.begin();
@@ -241,6 +260,14 @@ impl Actions {
                 }
             }
             Kind::Windows => self.switcher.add((mm / WINDOW_MM) as f32),
+            Kind::LiveWindows { steps } => {
+                let count = steps.take(mm);
+                if let Some(switcher) = &self.live_switcher {
+                    for _ in 0..count.unsigned_abs() {
+                        switcher.step(count.signum());
+                    }
+                }
+            }
         }
     }
 
@@ -264,6 +291,15 @@ impl Actions {
                     self.switcher.cancel();
                 } else {
                     self.switcher.end();
+                }
+            }
+            Some(Kind::LiveWindows { .. }) => {
+                if let Some(switcher) = &self.live_switcher {
+                    if cancelled {
+                        switcher.cancel();
+                    } else {
+                        switcher.pick();
+                    }
                 }
             }
             _ => {}

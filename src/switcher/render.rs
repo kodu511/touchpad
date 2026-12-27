@@ -98,8 +98,9 @@ struct Textures {
 
 /// An opaque 24-bit BGR texture with up to two smaller mip levels (1/2 and 1/4)
 /// so scaled cards stay sharp while using 25% less memory than 32-bit BGRA.
+#[derive(Clone)]
 pub struct Texture {
-    levels: Vec<BgrLevel>,
+    levels: Vec<std::sync::Arc<BgrLevel>>,
     /// How often its sides were halved, from the size of the card.
     detail: u8,
 }
@@ -134,24 +135,24 @@ impl Texture {
         }
         bytes.push(0);
         let mut levels = Vec::with_capacity(3);
-        levels.push(BgrLevel {
+        levels.push(std::sync::Arc::new(BgrLevel {
             width,
             height,
             bytes,
-        });
+        }));
         // Generate up to 2 mip levels (1/2 and 1/4) for smooth minification.
         for _ in 0..2 {
             let prev = levels.last().unwrap();
             if prev.width < 4 || prev.height < 4 {
                 break;
             }
-            levels.push(prev.half());
+            levels.push(std::sync::Arc::new(prev.half()));
         }
         Some(Self { levels, detail })
     }
 
     /// Frees the levels that are sharper than needed.
-    fn reduce(&mut self, detail: u8) {
+    pub(super) fn reduce(&mut self, detail: u8) {
         while self.detail < detail && self.levels.len() > 1 {
             self.levels.remove(0);
             self.detail += 1;
@@ -171,6 +172,7 @@ impl Texture {
         let usable = |level: &&BgrLevel| level.width > 1 && level.height > 1;
         self.levels[..=idx.min(self.levels.len() - 1)]
             .iter()
+            .map(std::sync::Arc::as_ref)
             .rfind(usable)
     }
 }

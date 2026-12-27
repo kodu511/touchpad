@@ -23,6 +23,7 @@ pub struct Config {
     /// names into `apps`, so this is empty afterwards.
     disabled_apps: Vec<String>,
     pub level_bar: bool,
+    pub live_switcher: bool,
     pub start_with_windows: bool,
     pub check_for_updates: bool,
     pub left: EdgeSettings,
@@ -470,6 +471,7 @@ impl Default for Config {
             apps: Vec::new(),
             disabled_apps: Vec::new(),
             level_bar: true,
+            live_switcher: false,
             start_with_windows: true,
             check_for_updates: true,
             left: EdgeSettings::new(Action::Volume),
@@ -670,6 +672,7 @@ impl Config {
             set(root, "disabled_apps", Array::new());
         }
         set(root, "level_bar", self.level_bar);
+        set(root, "live_switcher", self.live_switcher);
         set(root, "start_with_windows", self.start_with_windows);
         set(root, "check_for_updates", self.check_for_updates);
         for (edge, name) in EDGES {
@@ -928,6 +931,7 @@ mod tests {
                     apps: vec![program, App::new("game.exe".into(), None)],
                     disabled_apps: Vec::new(),
                     level_bar: false,
+                    live_switcher: true,
                     start_with_windows: false,
                     check_for_updates: false,
                     left: edge.clone(),

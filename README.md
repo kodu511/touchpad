@@ -60,10 +60,12 @@ A slide along the full edge covers the whole video, so a long video moves fast. 
 
 Choose Windows for an edge in settings to switch between open windows.
 
+In General, click **Window switcher** to alternate between **View 1** (original deck) and **View 2** (animated row with a blurred desktop). Both views keep the starting window live while you browse. The row wraps in both directions. At default sensitivity, each 10 mm of finger movement advances one window.
+
 - Slide along the edge to move through the deck of open windows, in the order of Alt+Tab.
 - Lift the finger to bring the chosen window to the front.
 - A second finger or a held mouse button cancels, and so does pausing the app. The window in front then stays there.
-- Minimized windows show their program icon in the deck and open again if you choose them.
+- Minimized windows open again if you choose them. Both views use the last saved preview when available, or the program icon.
 
 ### Taps
 

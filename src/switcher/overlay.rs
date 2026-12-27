@@ -1,6 +1,7 @@
 //! The thread that shows the deck. It owns the window over the screen, and turns
 //! a slide into the motion of the deck.
 
+use std::collections::HashMap;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -16,15 +17,18 @@ use windows::core::{Result, w};
 
 use super::Place;
 use super::loader::{Loaded, Loader, NO_PICTURE, picture_size};
+use super::preview::Preview;
 use super::render::{Renderer, Texture};
 use super::scene::{Card, Scene, card_size};
 use super::windows::{self as open, Window};
+use crate::live_switcher::windows::owner;
 use crate::theme;
 
 /// Wakes the thread after a command or a picture was sent.
 const WM_WAKE: u32 = WM_APP;
 /// Frees an unused early capture if no slide follows a finger landing.
 const FREE_TIMER: usize = 1;
+const PREVIEW_TIMER: usize = 2;
 const FREE_MS: u32 = 2_000;
 
 /// How long the first frame waits for the picture of the window in front.
@@ -254,6 +258,8 @@ struct Deck {
     scene: Scene,
     scale: f32,
     loader: Loader,
+    live: Option<Preview>,
+    has_live_frame: bool,
     /// The time of the last frame, or `None` if the deck stood still.
     last: Option<Instant>,
     /// Whether the finger is gone.
@@ -278,6 +284,8 @@ struct Overlay {
     size: (u32, u32),
     early: Option<Early>,
     deck: Option<Deck>,
+    /// Last picture per window, guarded against recycled handles.
+    previews: HashMap<isize, ((u32, u32), Texture)>,
 }
 
 impl Overlay {
@@ -290,6 +298,7 @@ impl Overlay {
             size: (0, 0),
             early: None,
             deck: None,
+            previews: HashMap::new(),
         }
     }
 
@@ -341,6 +350,14 @@ impl Overlay {
     }
 
     fn on_window_message(&mut self, message: &MSG) {
+        if message.message == WM_TIMER && message.wParam.0 == PREVIEW_TIMER {
+            self.previews
+                .retain(|&id, (saved, _)| owner(id) == Some(*saved));
+            if self.previews.is_empty() {
+                let _ = unsafe { KillTimer(Some(self.window), PREVIEW_TIMER) };
+            }
+            return;
+        }
         if message.message == WM_TIMER && message.wParam.0 == FREE_TIMER {
             if self.deck.is_none() {
                 self.renderer = None;
@@ -505,6 +522,10 @@ impl Overlay {
                 .filter(|early| early.window == windows[0].handle && early.taken.elapsed() < FRESH)
                 .unwrap_or_else(|| Early::take(&windows[0], monitor.picture_size(&windows[0])));
             if let Ok(Some(picture)) = early.picture.recv_timeout(PATIENCE) {
+                if let Some(key) = owner(windows[0].handle) {
+                    self.previews
+                        .insert(windows[0].handle, (key, picture.clone()));
+                }
                 renderer.set_picture(0, picture);
                 scene.picture_arrived(0);
                 has_first = true;
@@ -524,7 +545,23 @@ impl Overlay {
             )?;
         }
         let sizes = windows.iter().map(|w| monitor.picture_size(w)).collect();
+        let saved = windows
+            .iter()
+            .map(|window| {
+                let (key, picture) = self.previews.get(&window.handle)?;
+                (owner(window.handle) == Some(*key)).then(|| picture.clone())
+            })
+            .collect();
+        let live =
+            (from_front && !windows[0].minimized && open::can_capture(&windows[0])).then(|| {
+                Preview::start(
+                    windows[0].handle,
+                    monitor.picture_size(&windows[0]),
+                    self.window.0 as isize,
+                )
+            });
         let loader = Loader::start(
+            saved,
             &windows,
             sizes,
             has_first,
@@ -538,6 +575,8 @@ impl Overlay {
             scene,
             scale: monitor.scale,
             loader,
+            live,
+            has_live_frame: false,
             last: Some(Instant::now()),
             closing: false,
             report: Report {
@@ -555,9 +594,27 @@ impl Overlay {
         let (Some(deck), Some(renderer)) = (&mut self.deck, &mut self.renderer) else {
             return;
         };
+        if deck.closing {
+            deck.live = None;
+        }
+        let live_frame = deck
+            .live
+            .as_ref()
+            .and_then(|live| live.frames.try_recv().ok());
+        let mut restore_live = false;
         while let Ok(loaded) = deck.loader.loaded.try_recv() {
             let result = match loaded {
                 Loaded::Picture(index, picture) => {
+                    if index == 0 && deck.has_live_frame {
+                        restore_live = true;
+                        continue;
+                    }
+                    let window = &deck.windows[index];
+                    if !window.minimized
+                        && let Some(key) = owner(window.handle)
+                    {
+                        self.previews.insert(window.handle, (key, picture.clone()));
+                    }
                     // The user may have moved far away from the card meanwhile.
                     let wanted = deck.loader.wanted(index);
                     if wanted != NO_PICTURE {
@@ -576,6 +633,26 @@ impl Overlay {
             }
             // What arrives does not move, so this frame has to be asked for.
             deck.last.get_or_insert_with(Instant::now);
+        }
+        let id = deck.windows[0].handle;
+        let picture = live_frame.or_else(|| {
+            if !restore_live {
+                return None;
+            }
+            self.previews.get(&id).map(|(_, picture)| picture.clone())
+        });
+        if let Some(picture) = picture {
+            deck.has_live_frame = true;
+            if let Some(key) = owner(id) {
+                self.previews.insert(id, (key, picture.clone()));
+            }
+            let detail = deck.loader.wanted(0);
+            if detail != NO_PICTURE {
+                renderer.set_picture(0, picture);
+                renderer.reduce_picture(0, detail);
+                deck.scene.picture_arrived(0);
+                deck.last.get_or_insert_with(Instant::now);
+            }
         }
     }
 
@@ -614,6 +691,9 @@ impl Overlay {
         let _ = unsafe { ShowWindow(self.window, SW_HIDE) };
         self.renderer = None;
         self.early = None;
+        if !self.previews.is_empty() {
+            unsafe { SetTimer(Some(self.window), PREVIEW_TIMER, 500, None) };
+        }
         if let Some(Deck { report, .. }) = self.deck.take() {
             println!(
                 "Switcher closed. First frame after {:.1} ms, {} frames, slowest {:.2} ms.",
