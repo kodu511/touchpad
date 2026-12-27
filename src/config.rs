@@ -23,6 +23,10 @@ pub struct Config {
     /// names into `apps`, so this is empty afterwards.
     disabled_apps: Vec<String>,
     pub level_bar: bool,
+    double_tap_corners: bool,
+    pub corner_widths: [u8; 4],
+    pub hold_tenths: [u8; 4],
+    pub double_enabled: [bool; 4],
     pub start_with_windows: bool,
     pub check_for_updates: bool,
     pub left: EdgeSettings,
@@ -151,6 +155,8 @@ impl EdgeChange {
 pub enum TapAction {
     Mute,
     PlayPause,
+    SeekForward(u32),
+    SeekBackward(u32),
     Next,
     Previous,
     Shortcut(Shortcut),
@@ -161,6 +167,19 @@ pub enum TapAction {
 impl TapAction {
     fn parse(text: &str) -> Result<Self, String> {
         let text = text.trim();
+        for (prefix, seek) in [
+            ("seek-forward-", Self::SeekForward as fn(u32) -> Self),
+            ("seek-backward-", Self::SeekBackward),
+        ] {
+            if let Some(value) = text.strip_prefix(prefix) {
+                return value
+                    .parse::<u32>()
+                    .ok()
+                    .filter(|seconds| (1..=60).contains(seconds))
+                    .map(seek)
+                    .ok_or_else(|| format!("{prefix} requires 1 to 60 seconds"));
+            }
+        }
         let named = [
             ("mute", Self::Mute),
             ("play-pause", Self::PlayPause),
@@ -181,7 +200,7 @@ impl TapAction {
                     e
                 } else {
                     format!(
-                        "\"{text}\" is not mute, play-pause, next, previous, off \
+                        "\"{text}\" is not mute, play-pause, seek-forward-10, seek-backward-10, next, previous, off \
                          or a shortcut such as Ctrl+W"
                     )
                 }
@@ -193,6 +212,8 @@ impl fmt::Display for TapAction {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         match self {
             Self::Mute => f.write_str("mute"),
+            Self::SeekBackward(seconds) => write!(f, "seek-backward-{seconds}"),
+            Self::SeekForward(seconds) => write!(f, "seek-forward-{seconds}"),
             Self::PlayPause => f.write_str("play-pause"),
             Self::Next => f.write_str("next"),
             Self::Previous => f.write_str("previous"),
@@ -203,16 +224,41 @@ impl fmt::Display for TapAction {
 }
 
 /// The places that can be tapped, in the order of `TapSettings`.
-const SPOTS: [(Spot, &str); 8] = [
-    (Spot::Edge(Edge::Left), "left"),
-    (Spot::Edge(Edge::Right), "right"),
-    (Spot::Edge(Edge::Bottom), "bottom"),
-    (Spot::Edge(Edge::Top), "top"),
-    (Spot::Corner(Corner::TopLeft), "top_left"),
-    (Spot::Corner(Corner::TopRight), "top_right"),
-    (Spot::Corner(Corner::BottomLeft), "bottom_left"),
-    (Spot::Corner(Corner::BottomRight), "bottom_right"),
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Gesture {
+    #[default]
+    Tap,
+    DoubleTap,
+    Hold,
+}
+
+const TAP_KEYS: [&str; 16] = [
+    "left",
+    "right",
+    "bottom",
+    "top",
+    "top_left",
+    "top_right",
+    "bottom_left",
+    "bottom_right",
+    "top_left_double",
+    "top_right_double",
+    "bottom_left_double",
+    "bottom_right_double",
+    "top_left_hold",
+    "top_right_hold",
+    "bottom_left_hold",
+    "bottom_right_hold",
 ];
+
+fn binding_index(spot: Spot, gesture: Gesture) -> usize {
+    spot_index(spot)
+        + if matches!(spot, Spot::Corner(_)) {
+            gesture as usize * 4
+        } else {
+            0
+        }
+}
 
 fn spot_index(spot: Spot) -> usize {
     match spot {
@@ -227,17 +273,17 @@ fn spot_index(spot: Spot) -> usize {
     }
 }
 
-/// The places that a table of the file sets, with their position in `SPOTS`.
+/// The places that a table of the file sets, with their position in `TAP_KEYS`.
 fn read_taps<'de, D: Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Vec<(usize, TapAction)>, D::Error> {
     let table = BTreeMap::<String, String>::deserialize(deserializer)?;
     let read = |(key, text): (String, String)| {
-        let at = SPOTS
+        let at = TAP_KEYS
             .iter()
-            .position(|&(_, name)| name == key)
+            .position(|&name| name == key)
             .ok_or_else(|| {
-                let names = SPOTS.map(|(_, name)| name).join(", ");
+                let names = TAP_KEYS.join(", ");
                 D::Error::custom(format!("taps: {key} is not one of {names}"))
             })?;
         let action = TapAction::parse(&text)
@@ -249,7 +295,7 @@ fn read_taps<'de, D: Deserializer<'de>>(
 
 /// What a tap does at each place. A place that the file leaves out is off.
 #[derive(Debug, Clone, Default, PartialEq)]
-pub struct TapSettings([TapAction; 8]);
+pub struct TapSettings([TapAction; 16]);
 
 impl<'de> Deserialize<'de> for TapSettings {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
@@ -269,7 +315,7 @@ impl TapSettings {
     /// Puts the taps into a table of the file. An off that the file does not
     /// list stays unlisted.
     fn write(&self, table: &mut dyn TableLike) {
-        for (&(_, name), action) in SPOTS.iter().zip(&self.0) {
+        for (&name, action) in TAP_KEYS.iter().zip(&self.0) {
             if *action != TapAction::Off || table.contains_key(name) {
                 set(table, name, action.to_string());
             }
@@ -279,7 +325,7 @@ impl TapSettings {
 
 /// The taps that a program changes. `None` follows the normal setup.
 #[derive(Debug, Clone, Default, PartialEq)]
-pub struct TapChanges([Option<TapAction>; 8]);
+pub struct TapChanges([Option<TapAction>; 16]);
 
 impl<'de> Deserialize<'de> for TapChanges {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
@@ -293,7 +339,7 @@ impl<'de> Deserialize<'de> for TapChanges {
 
 impl TapChanges {
     fn write(&self, table: &mut dyn TableLike) {
-        for (&(_, name), change) in SPOTS.iter().zip(&self.0) {
+        for (&name, change) in TAP_KEYS.iter().zip(&self.0) {
             set_or_remove(table, name, change.as_ref().map(TapAction::to_string));
         }
     }
@@ -368,6 +414,7 @@ impl App {
     }
 
     /// What a tap does in this program, if it changes that.
+    #[cfg(test)]
     pub fn tap(&self, spot: Spot) -> Option<&TapAction> {
         self.taps.0[spot_index(spot)].as_ref()
     }
@@ -470,6 +517,10 @@ impl Default for Config {
             apps: Vec::new(),
             disabled_apps: Vec::new(),
             level_bar: true,
+            double_tap_corners: false,
+            corner_widths: [12; 4],
+            hold_tenths: [30; 4],
+            double_enabled: [true; 4],
             start_with_windows: true,
             check_for_updates: true,
             left: EdgeSettings::new(Action::Volume),
@@ -507,6 +558,35 @@ impl Config {
     fn parse(text: &str) -> Result<Self, String> {
         let mut config: Self = toml::from_str(text).map_err(|e| e.to_string())?;
         config.turn_off_listed_apps();
+        if config
+            .corner_widths
+            .iter()
+            .any(|width| !(6..=30).contains(width))
+        {
+            return Err("corner_widths must be 6 to 30 mm".into());
+        }
+        if config
+            .hold_tenths
+            .iter()
+            .any(|time| !(5..=50).contains(time))
+        {
+            return Err("hold_tenths must be 5 to 50".into());
+        }
+        if config.double_tap_corners {
+            for i in 4..8 {
+                let old = std::mem::take(&mut config.taps.0[i]);
+                if config.taps.0[i + 4] == TapAction::Off {
+                    config.taps.0[i + 4] = old;
+                }
+                for app in &mut config.apps {
+                    let old = app.taps.0[i].take();
+                    if app.taps.0[i + 4].is_none() {
+                        app.taps.0[i + 4] = old;
+                    }
+                }
+            }
+            config.double_tap_corners = false;
+        }
         for (edge, name) in EDGES {
             config.edge(edge).check(name)?;
         }
@@ -579,30 +659,72 @@ impl Config {
             right: edge(Edge::Right),
             bottom: edge(Edge::Bottom),
             top: edge(Edge::Top),
-            taps: TapSettings(SPOTS.map(|(spot, _)| self.tap_in(app, spot))),
+            taps: TapSettings(std::array::from_fn(|i| self.binding_at(app, i))),
             ..*self
         }
     }
 
     /// What a tap does in the normal setup.
+    #[cfg(test)]
     pub fn tap(&self, spot: Spot) -> &TapAction {
         &self.taps.0[spot_index(spot)]
     }
 
     /// What a tap does in a program, or in the normal setup. A program that
     /// sets a tap to off wins over an action of the normal setup.
+    #[cfg(test)]
     pub fn tap_in(&self, app: Option<usize>, spot: Spot) -> TapAction {
-        let own = app.and_then(|i| self.apps.get(i)?.tap(spot));
-        own.unwrap_or_else(|| self.tap(spot)).clone()
+        self.binding(app, spot, Gesture::Tap)
+    }
+
+    fn binding_at(&self, app: Option<usize>, index: usize) -> TapAction {
+        app.and_then(|i| self.apps.get(i)?.taps.0[index].as_ref())
+            .unwrap_or(&self.taps.0[index])
+            .clone()
+    }
+
+    pub fn binding(&self, app: Option<usize>, spot: Spot, gesture: Gesture) -> TapAction {
+        self.binding_at(app, binding_index(spot, gesture))
+    }
+
+    pub fn action(&self, spot: Spot, gesture: Gesture) -> &TapAction {
+        &self.taps.0[binding_index(spot, gesture)]
+    }
+
+    pub fn has_override(&self, app: Option<usize>, spot: Spot, gesture: Gesture) -> bool {
+        app.and_then(|i| self.apps.get(i))
+            .is_some_and(|app| app.taps.0[binding_index(spot, gesture)].is_some())
+    }
+
+    pub fn enabled(&self, spot: Spot, gesture: Gesture) -> bool {
+        if let Spot::Corner(corner) = spot
+            && gesture == Gesture::DoubleTap
+            && !self.double_enabled[corner as usize]
+        {
+            return false;
+        }
+        *self.action(spot, gesture) != TapAction::Off
     }
 
     /// `None` removes the change of a program. In the normal setup it means off.
+    #[cfg(test)]
     pub fn set_tap(&mut self, app: Option<usize>, spot: Spot, action: Option<TapAction>) {
+        self.set_binding(app, spot, Gesture::Tap, action);
+    }
+
+    pub fn set_binding(
+        &mut self,
+        app: Option<usize>,
+        spot: Spot,
+        gesture: Gesture,
+        action: Option<TapAction>,
+    ) {
+        let index = binding_index(spot, gesture);
         match app {
-            None => self.taps.0[spot_index(spot)] = action.unwrap_or_default(),
+            None => self.taps.0[index] = action.unwrap_or_default(),
             Some(i) => {
                 if let Some(app) = self.apps.get_mut(i) {
-                    app.taps.0[spot_index(spot)] = action;
+                    app.taps.0[index] = action;
                 }
             }
         }
@@ -670,6 +792,28 @@ impl Config {
             set(root, "disabled_apps", Array::new());
         }
         set(root, "level_bar", self.level_bar);
+        root.remove("double_tap_corners");
+        set(
+            root,
+            "corner_widths",
+            self.corner_widths
+                .map(i64::from)
+                .into_iter()
+                .collect::<Array>(),
+        );
+        set(
+            root,
+            "hold_tenths",
+            self.hold_tenths
+                .map(i64::from)
+                .into_iter()
+                .collect::<Array>(),
+        );
+        set(
+            root,
+            "double_enabled",
+            self.double_enabled.into_iter().collect::<Array>(),
+        );
         set(root, "start_with_windows", self.start_with_windows);
         set(root, "check_for_updates", self.check_for_updates);
         for (edge, name) in EDGES {
@@ -928,6 +1072,10 @@ mod tests {
                     apps: vec![program, App::new("game.exe".into(), None)],
                     disabled_apps: Vec::new(),
                     level_bar: false,
+                    double_tap_corners: false,
+                    corner_widths: [6, 12, 18, 30],
+                    hold_tenths: [5, 15, 30, 50],
+                    double_enabled: [true, false, true, false],
                     start_with_windows: false,
                     check_for_updates: false,
                     left: edge.clone(),
@@ -998,6 +1146,17 @@ mod tests {
             Some(&TapAction::Off)
         );
         assert_eq!(app.tap(Spot::Edge(Edge::Left)), None);
+    }
+
+    #[test]
+    fn seek_forward_round_trips_only_valid_intervals() {
+        for seconds in [1, 5, 10, 60] {
+            let action = TapAction::SeekForward(seconds);
+            assert_eq!(TapAction::parse(&action.to_string()).unwrap(), action);
+        }
+        for text in ["seek-forward-0", "seek-forward-61", "seek-forward-1.5"] {
+            assert!(TapAction::parse(text).is_err());
+        }
     }
 
     #[test]
@@ -1248,6 +1407,24 @@ mod tests {
         let saved = config.write(text).unwrap();
         assert!(saved.contains("# Wide\nwidth_mm = 9.0 # mm\n"), "{saved}");
         assert!(saved.contains("[left] # Edge"), "{saved}");
+    }
+
+    #[test]
+    fn legacy_double_enabled_and_app_overrides_migrate() {
+        let config = parse(
+            "double_tap_corners = true\n[taps]\ntop_left = 'play-pause'\n[[apps]]\nprogram = 'player.exe'\ntaps = { top_left = 'seek-backward-10' }",
+        );
+        let spot = Spot::Corner(Corner::TopLeft);
+        assert_eq!(config.tap(spot), &TapAction::Off);
+        assert_eq!(
+            config.binding(None, spot, Gesture::DoubleTap),
+            TapAction::PlayPause
+        );
+        assert_eq!(
+            config.binding(Some(0), spot, Gesture::DoubleTap),
+            TapAction::SeekBackward(10)
+        );
+        assert_eq!(parse(&config.write("").unwrap()), config);
     }
 
     fn parse(text: &str) -> Config {

@@ -16,7 +16,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{Error, Result, w};
 
 use crate::actions::Actions;
-use crate::config::{Action, Config, ConfigFile, EdgeSettings, TapAction};
+use crate::config::{Action, Config, ConfigFile, EdgeSettings, Gesture};
 use crate::cursor::{self, ClickBlock, Freeze};
 use crate::foreground;
 use crate::gesture::{Edge, Event, Recognizer, Spot, Strips};
@@ -231,8 +231,8 @@ impl App {
                 let edges = self.pads[index].recognizer.pending_edges();
                 self.actions.prepare(&self.here, edges);
             }
-            if let Some(spot) = self.tap(index, &touches, stopped, held, received) {
-                self.actions.tap(spot, &self.here);
+            if let Some((spot, gesture)) = self.tap(index, &touches, stopped, held, received) {
+                self.actions.tap(spot, gesture, &self.here);
             }
         }
         self.watch_clicks(received);
@@ -247,15 +247,21 @@ impl App {
         stopped: bool,
         held: bool,
         received: Instant,
-    ) -> Option<Spot> {
+    ) -> Option<(Spot, Gesture)> {
         let touchpad = &self.pads[pad].touchpad;
         let size = (touchpad.width(), touchpad.height());
         let here = &self.here;
         cursor::with_taps(|taps| {
             // A click of the touch before can still hold its button down.
             let blocked = stopped || (held && !taps.may_hold_click(received));
-            let action_at = |spot| *here.tap(spot) != TapAction::Off;
+            let action_at = |spot| {
+                here.enabled(spot, Gesture::Tap)
+                    || (matches!(spot, Spot::Corner(_))
+                        && (here.enabled(spot, Gesture::DoubleTap)
+                            || here.enabled(spot, Gesture::Hold)))
+            };
             taps.update(touches, received, blocked, size, action_at)
+                .map(|spot| (spot, taps.gesture))
         })
     }
 
@@ -276,7 +282,13 @@ impl App {
 
     /// Takes the hook away when it is no longer needed, or when reports stop.
     fn on_click_watch(&mut self) {
-        if self.last_report.elapsed() > SILENCE {
+        let now = Instant::now();
+        if !self.tray.is_paused() && !self.disabled_here {
+            while let Some(spot) = cursor::with_taps(|taps| taps.pending_single(Some(now))) {
+                self.actions.tap(spot, Gesture::Tap, &self.here);
+            }
+        }
+        if self.last_report.elapsed() > SILENCE || self.tray.is_paused() {
             cursor::with_taps(Taps::reset);
         }
         self.watch_clicks(Instant::now());
@@ -287,8 +299,27 @@ impl App {
     fn on_touch(&mut self, pad: usize) {
         self.reload_settings();
         let (app, here) = settings_in_front(&self.config, &mut self.products);
+        if here != self.here && !self.tray.is_paused() {
+            while let Some(spot) = cursor::with_taps(|taps| taps.pending_single(None)) {
+                self.actions.tap(spot, Gesture::Tap, &self.here);
+            }
+        }
         self.disabled_here = app.is_some_and(|i| !self.config.apps[i].gestures);
         self.pads[pad].recognizer.set_strips(strips(&here));
+        cursor::with_taps(|taps| {
+            taps.widths = here.corner_widths;
+            taps.hold_tenths = here.hold_tenths;
+            let corners = [
+                crate::gesture::Corner::TopLeft,
+                crate::gesture::Corner::TopRight,
+                crate::gesture::Corner::BottomLeft,
+                crate::gesture::Corner::BottomRight,
+            ];
+            taps.doubles = corners.map(|c| here.enabled(Spot::Corner(c), Gesture::DoubleTap));
+            taps.holds = corners.map(|c| here.enabled(Spot::Corner(c), Gesture::Hold));
+            taps.hold_only = corners
+                .map(|c| !here.enabled(Spot::Corner(c), Gesture::Tap) && !taps.doubles[c as usize]);
+        });
         self.here = here;
     }
 

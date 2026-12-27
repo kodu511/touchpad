@@ -58,6 +58,8 @@ enum Command {
     },
     /// Goes to the next track if true, or the previous one.
     Skip(bool),
+    SeekForward(u32),
+    SeekBackward(u32),
 }
 
 /// Sends slides to a worker thread, so a slow player never delays touch input.
@@ -83,6 +85,14 @@ impl Media {
 
     pub fn add(&self, mm: f64, video_speed: f64) {
         let _ = self.commands.send(Command::Move { mm, video_speed });
+    }
+
+    pub fn seek_forward(&self, seconds: u32) {
+        let _ = self.commands.send(Command::SeekForward(seconds));
+    }
+
+    pub fn seek_backward(&self, seconds: u32) {
+        let _ = self.commands.send(Command::SeekBackward(seconds));
     }
 
     pub fn skip(&self, forward: bool) {
@@ -121,6 +131,31 @@ fn run(commands: &Receiver<Command>, show: impl Fn(f64, f64), no_track: impl Fn(
             _ => commands.recv().map_err(|_| RecvTimeoutError::Disconnected),
         };
         match command {
+            Ok(Command::SeekForward(seconds)) => {
+                let result = player(&mut manager).and_then(|session| {
+                    let mut timeline = read(&session)?;
+                    timeline.position =
+                        (timeline.position + f64::from(seconds)).min(timeline.length);
+                    session.TryChangePlaybackPositionAsync(timeline.ticks())?;
+                    show(timeline.position, timeline.length);
+                    Ok(())
+                });
+                if let Err(e) = result {
+                    eprintln!("The player did not seek forward: {e}");
+                }
+            }
+            Ok(Command::SeekBackward(seconds)) => {
+                let result = player(&mut manager).and_then(|session| {
+                    let mut timeline = read(&session)?;
+                    timeline.position = (timeline.position - f64::from(seconds)).max(0.0);
+                    session.TryChangePlaybackPositionAsync(timeline.ticks())?;
+                    show(timeline.position, timeline.length);
+                    Ok(())
+                });
+                if let Err(e) = result {
+                    eprintln!("The player did not seek backward: {e}");
+                }
+            }
             Ok(Command::Begin(full_mm)) => {
                 if let Target::Video(video) = &mut target {
                     video.jump();
@@ -224,7 +259,7 @@ impl Video {
         self.waiting = false;
         self.last_jump = Some(Instant::now());
         // The answer is not awaited, because a player can take long to give it.
-        let ticks = ((self.timeline.start + self.timeline.position) * TICKS) as i64;
+        let ticks = self.timeline.ticks();
         if let Err(e) = self.session.TryChangePlaybackPositionAsync(ticks) {
             eprintln!("The player did not jump: {e}");
         }
@@ -290,6 +325,10 @@ struct Timeline {
 }
 
 impl Timeline {
+    fn ticks(&self) -> i64 {
+        ((self.start + self.position) * TICKS) as i64
+    }
+
     /// Returns `None` if there is no length to scale a slide to.
     fn new(start: f64, end: f64, position: f64) -> Option<Self> {
         let length = end - start;

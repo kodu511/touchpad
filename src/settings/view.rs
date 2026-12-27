@@ -9,7 +9,7 @@ use super::icons::{self, Icon};
 use super::pad::{CORNERS, EDGES, Pad, PadColors, Shown, Widths};
 use crate::canvas::{Align, Canvas, Point, Rect, Style};
 use crate::config::{
-    Action, App, Config, EdgeChange, EdgeSettings, Screen, TapAction, without_numbers,
+    Action, App, Config, EdgeChange, EdgeSettings, Gesture, Screen, TapAction, without_numbers,
 };
 use crate::fonts::{BOLD, FONT};
 use crate::gesture::{Contact, Corner, Edge, Spot};
@@ -42,8 +42,7 @@ const NAME_EXTRA: f32 = 46.0;
 const NAME_X: f32 = 31.0;
 const SLIDE_PAGE: Rect = rect(24.0, 388.0, 80.0, 30.0);
 const TAP_PAGE: Rect = rect(110.0, 388.0, 80.0, 30.0);
-/// What a corner has in place of the buttons of the pages.
-const CORNER_NOTE: Rect = rect(24.0, 394.0, 176.0, 20.0);
+
 const STATUS: Rect = rect(206.0, 394.0, 172.0, 20.0);
 const UNDO: Rect = rect(382.0, 390.0, 54.0, 28.0);
 const GESTURES: Rect = rect(440.0, 390.0, 256.0, 28.0);
@@ -75,6 +74,8 @@ pub enum Page {
 pub enum Tile {
     Mute,
     PlayPause,
+    SeekForward,
+    SeekBackward,
     Next,
     Previous,
     Shortcut,
@@ -110,6 +111,10 @@ pub enum Id {
     Tap(Tile),
     /// The field with the keys that a tap presses.
     TapKeys,
+    DoubleTapCorners,
+    Gesture(Gesture),
+    CornerWidth,
+    HoldTime,
     Width,
     /// Whether the direction is reversed.
     Direction(bool),
@@ -128,6 +133,7 @@ pub struct View {
     /// The program that the settings are for, or `None` for the normal setup.
     pub app: Option<usize>,
     pub spot: Spot,
+    pub gesture: Gesture,
     /// The page that an edge shows. A corner only has the Tap page.
     edge_page: Page,
     /// Whether the settings for all edges replace the ones for one edge.
@@ -171,6 +177,9 @@ struct Entry {
 
 /// A drag of the slider and the settings from before it.
 struct Drag {
+    corner: Option<Corner>,
+    hold: Option<Corner>,
+    seek: Option<Spot>,
     app: Option<usize>,
     edge: Edge,
     before: Config,
@@ -254,11 +263,13 @@ fn contains(r: Rect, x: f32, y: f32) -> bool {
 impl View {
     /// `pad` is the size of the touchpad in millimetres.
     pub fn new(config: Config, pad: (f64, f64), light: bool) -> Self {
-        let pad = Pad::new(pad, &widths(&config, None));
+        let mut pad = Pad::new(pad, &widths(&config, None));
+        pad.set_corner_widths(config.corner_widths);
         let mut view = Self {
             config,
             app: None,
             spot: Spot::Edge(Edge::Left),
+            gesture: Gesture::Tap,
             edge_page: Page::Slide,
             general: false,
             hover: None,
@@ -296,6 +307,7 @@ impl View {
     pub fn touch(&mut self, pad: (f64, f64), contacts: &[Contact]) {
         if !self.pad.is_size(pad.0, pad.1) {
             self.pad = Pad::new(pad, &self.widths());
+            self.pad.set_corner_widths(self.config.corner_widths);
             self.restyled();
         }
         self.pad.touch(contacts);
@@ -303,6 +315,7 @@ impl View {
 
     /// Returns whether anything still moves.
     pub fn step(&mut self, seconds: f32, animate: bool) -> bool {
+        self.pad.set_corner_widths(self.config.corner_widths);
         self.pad.step(&self.widths(), seconds, animate)
     }
 
@@ -329,6 +342,7 @@ impl View {
     /// Selects an edge or a corner of the pad.
     pub fn select_spot(&mut self, spot: Spot) {
         self.spot = spot;
+        self.gesture = Gesture::Tap;
         self.general = false;
         self.capturing = None;
     }
@@ -353,11 +367,19 @@ impl View {
 
     /// What a tap at the selected spot does in the selected program.
     pub fn tap(&self) -> TapAction {
-        self.config.tap_in(self.app, self.spot)
+        self.config.binding(self.app, self.spot, self.gesture)
     }
 
     pub fn choose_tap(&mut self, tile: Tile) {
         let action = match tile {
+            Tile::SeekBackward => match self.tap() {
+                action @ TapAction::SeekBackward(_) => action,
+                _ => TapAction::SeekBackward(10),
+            },
+            Tile::SeekForward => match self.tap() {
+                action @ TapAction::SeekForward(_) => action,
+                _ => TapAction::SeekForward(10),
+            },
             Tile::Mute => TapAction::Mute,
             Tile::PlayPause => TapAction::PlayPause,
             Tile::Next => TapAction::Next,
@@ -372,7 +394,8 @@ impl View {
             },
             Tile::Off => TapAction::Off,
         };
-        self.config.set_tap(self.app, self.spot, Some(action));
+        self.config
+            .set_binding(self.app, self.spot, self.gesture, Some(action));
     }
 
     /// Gives a recorded shortcut to the field that waited for it.
@@ -383,7 +406,9 @@ impl View {
             Id::Back => change.back = Some(shortcut),
             Id::TapKeys => {
                 let action = TapAction::Shortcut(shortcut);
-                return self.config.set_tap(self.app, self.spot, Some(action));
+                return self
+                    .config
+                    .set_binding(self.app, self.spot, self.gesture, Some(action));
             }
             _ => return,
         }
@@ -396,7 +421,7 @@ impl View {
 
     /// Which corners have an action, in the order of `CORNERS`.
     fn corner_taps(&self) -> [bool; 4] {
-        CORNERS.map(|corner| self.config.tap_in(self.app, Spot::Corner(corner)) != TapAction::Off)
+        CORNERS.map(|corner| self.label_action(Spot::Corner(corner)).1 != TapAction::Off)
     }
 
     /// What a program changes in an edge, or `None` if it changes nothing.
@@ -406,9 +431,43 @@ impl View {
     }
 
     /// Whether the selected program changes what a tap at this spot does.
+    fn label_action(&self, spot: Spot) -> (Gesture, TapAction) {
+        for gesture in [Gesture::Tap, Gesture::DoubleTap, Gesture::Hold] {
+            if gesture == Gesture::DoubleTap && !self.double_enabled(spot) {
+                continue;
+            }
+            let action = self.config.binding(self.app, spot, gesture);
+            if action != TapAction::Off {
+                return (gesture, action);
+            }
+        }
+        (Gesture::Tap, TapAction::Off)
+    }
+
+    fn double_enabled(&self, spot: Spot) -> bool {
+        matches!(spot, Spot::Corner(c) if self.config.double_enabled[c as usize])
+    }
+
+    pub fn change_corner(&mut self, step: Option<bool>) {
+        let Spot::Corner(corner) = self.spot else {
+            return;
+        };
+        let i = corner as usize;
+        if let Some(up) = step {
+            let width = &mut self.config.corner_widths[i];
+            *width = if up {
+                (*width + 1).min(30)
+            } else {
+                (*width - 1).max(6)
+            };
+            self.pad.set_corner_widths(self.config.corner_widths);
+        } else {
+            self.config.double_enabled[i] ^= true;
+        }
+    }
+
     fn changes_tap(&self, spot: Spot) -> bool {
-        let app = self.app.and_then(|i| self.config.apps.get(i));
-        app.is_some_and(|app| app.tap(spot).is_some())
+        self.config.has_override(self.app, spot, self.gesture)
     }
 
     /// Whether the selected program changes what the open page shows.
@@ -428,7 +487,10 @@ impl View {
                     *app.edge_mut(edge) = EdgeChange::default();
                 }
             }
-            _ if self.app.is_some() => self.config.set_tap(self.app, self.spot, None),
+            _ if self.app.is_some() => {
+                self.config
+                    .set_binding(self.app, self.spot, self.gesture, None)
+            }
             _ => {}
         }
     }
@@ -611,6 +673,15 @@ impl View {
     /// Starts a drag of the slider for the selected edge.
     pub fn begin_drag(&mut self, x: f32) {
         self.drag = Some(Drag {
+            hold: match (self.focus, self.spot) {
+                (Id::HoldTime, Spot::Corner(corner)) => Some(corner),
+                _ => None,
+            },
+            corner: match (self.focus, self.spot) {
+                (Id::CornerWidth, Spot::Corner(corner)) => Some(corner),
+                _ => None,
+            },
+            seek: self.seek_seconds().map(|_| self.spot),
             app: self.app,
             edge: self.selected_edge(),
             before: self.config.clone(),
@@ -625,8 +696,37 @@ impl View {
         let Some(drag) = &self.drag else {
             return false;
         };
+        if let Some(corner) = drag.hold {
+            let next = (5.0 + Self::slider_share(x) * 45.0).round() as u8;
+            let current = &mut self.config.hold_tenths[corner as usize];
+            let changed = *current != next;
+            *current = next;
+            return changed;
+        }
+        if let Some(corner) = drag.corner {
+            let share = Self::slider_share(x);
+            let next = (6.0 + share * 24.0).round() as u8;
+            let current = &mut self.config.corner_widths[corner as usize];
+            let changed = *current != next;
+            *current = next;
+            self.pad.set_corner_widths(self.config.corner_widths);
+            return changed;
+        }
+        if let Some(spot) = drag.seek {
+            let action = seek_with_seconds(
+                self.config.binding(drag.app, spot, self.gesture),
+                width as u32,
+            );
+            let changed = self.config.binding(drag.app, spot, self.gesture) != action;
+            self.config
+                .set_binding(drag.app, spot, self.gesture, Some(action));
+            return changed;
+        }
         let (app, edge) = (drag.app, drag.edge);
         let old = self.config.edge_in(app, edge).width_mm;
+        if old != width {
+            self.pad.prioritize(edge);
+        }
         let change = EdgeChange {
             width_mm: Some(width),
             ..Default::default()
@@ -645,22 +745,100 @@ impl View {
     pub fn end_drag(&mut self) -> Option<bool> {
         let drag = self.drag.take()?;
         let width = |config: &Config| config.edge_in(drag.app, drag.edge).width_mm;
-        let moved = width(&self.config) != width(&drag.before);
+        let moved = if drag.hold.is_some() {
+            self.config.hold_tenths != drag.before.hold_tenths
+        } else if drag.corner.is_some() {
+            self.config.corner_widths != drag.before.corner_widths
+        } else if let Some(spot) = drag.seek {
+            self.config.binding(drag.app, spot, self.gesture)
+                != drag.before.binding(drag.app, spot, self.gesture)
+        } else {
+            width(&self.config) != width(&drag.before)
+        };
         if !moved {
             self.config = drag.before;
         }
         Some(moved)
     }
 
+    fn seek_seconds(&self) -> Option<u32> {
+        if self.page() == Page::Tap
+            && let TapAction::SeekForward(seconds) | TapAction::SeekBackward(seconds) = self.tap()
+        {
+            return Some(seconds);
+        }
+        None
+    }
+
+    pub fn step_slider(&mut self, up: bool) -> bool {
+        if self.focus == Id::HoldTime
+            && let Spot::Corner(corner) = self.spot
+        {
+            let time = &mut self.config.hold_tenths[corner as usize];
+            let next = if up {
+                (*time + 1).min(50)
+            } else {
+                (*time - 1).max(5)
+            };
+            let changed = *time != next;
+            *time = next;
+            return changed;
+        }
+        if self.focus == Id::CornerWidth {
+            let previous = self.config.corner_widths;
+            self.change_corner(Some(up));
+            return previous != self.config.corner_widths;
+        }
+        if let Some(seconds) = self.seek_seconds() {
+            let next = if up {
+                (seconds + 1).min(60)
+            } else {
+                (seconds - 1).max(1)
+            };
+            if next == seconds {
+                return false;
+            }
+            self.config.set_binding(
+                self.app,
+                self.spot,
+                self.gesture,
+                Some(seek_with_seconds(self.tap(), next)),
+            );
+            return true;
+        }
+        let next = self.next_width(up);
+        if next == self.edge().width_mm {
+            return false;
+        }
+        self.pad.prioritize(self.selected_edge());
+        self.set(EdgeChange {
+            width_mm: Some(next),
+            ..Default::default()
+        });
+        true
+    }
+
     pub fn knob(&self, width: f64) -> Point {
-        let share = ((width - 3.0) / 27.0).clamp(0.0, 1.0) as f32;
+        let share = if let Some(seconds) = self.seek_seconds() {
+            (seconds - 1) as f32 / 59.0
+        } else {
+            ((width - 3.0) / 27.0).clamp(0.0, 1.0) as f32
+        };
         let x = SLIDER.x + KNOB / 2.0 + share * (SLIDER.w - KNOB);
         (x, SLIDER.y + SLIDER.h / 2.0)
     }
 
+    fn slider_share(x: f32) -> f32 {
+        ((x - SLIDER.x - KNOB / 2.0) / (SLIDER.w - KNOB)).clamp(0.0, 1.0)
+    }
+
     pub fn width_at(&self, x: f32) -> f64 {
-        let share = ((x - SLIDER.x - KNOB / 2.0) / (SLIDER.w - KNOB)).clamp(0.0, 1.0);
-        (3.0 + f64::from(share) * 27.0).round()
+        let share = Self::slider_share(x);
+        if self.seek_seconds().is_some() {
+            (1.0 + f64::from(share) * 59.0).round()
+        } else {
+            (3.0 + f64::from(share) * 27.0).round()
+        }
     }
 
     pub fn next_width(&self, up: bool) -> f64 {
@@ -695,6 +873,16 @@ impl View {
             if matches!(self.spot, Spot::Edge(_)) {
                 all.push((Id::Page(Page::Slide), SLIDE_PAGE));
                 all.push((Id::Page(Page::Tap), TAP_PAGE));
+            } else {
+                for (i, gesture) in [Gesture::Tap, Gesture::DoubleTap, Gesture::Hold]
+                    .into_iter()
+                    .enumerate()
+                {
+                    all.push((
+                        Id::Gesture(gesture),
+                        rect(24.0 + 92.0 * i as f32, 388.0, 88.0, 30.0),
+                    ));
+                }
             }
             if self.app.is_some() {
                 if self.is_changed() {
@@ -714,6 +902,19 @@ impl View {
         } else if self.page() == Page::Tap {
             for (i, tile) in Tile::ALL.into_iter().enumerate() {
                 all.push((Id::Tap(tile), tile_place(i)));
+            }
+            if matches!(self.spot, Spot::Corner(_)) {
+                all.push((Id::Tap(Tile::SeekForward), tile_place(6)));
+                all.push((Id::Tap(Tile::SeekBackward), tile_place(7)));
+                all.push((Id::CornerWidth, rect(440.0, 552.0, 256.0, 30.0)));
+                if self.gesture == Gesture::DoubleTap {
+                    all.push((Id::DoubleTapCorners, rect(440.0, 502.0, 256.0, 34.0)));
+                } else if self.gesture == Gesture::Hold {
+                    all.push((Id::HoldTime, rect(440.0, 509.0, 256.0, 22.0)));
+                }
+                if self.seek_seconds().is_some() {
+                    all.push((Id::Width, SLIDER));
+                }
             }
             if matches!(self.tap(), TapAction::Shortcut(_)) {
                 all.push((Id::TapKeys, rect(440.0, 464.0, 256.0, 38.0)));
@@ -757,7 +958,7 @@ impl View {
     /// without a tap has a label only while it is selected, or if the selected
     /// program turned its tap off.
     fn label(&self, spot: Spot) -> Option<(Rect, [Point; 3])> {
-        let taps = self.config.tap_in(self.app, spot) != TapAction::Off;
+        let taps = self.label_action(spot).1 != TapAction::Off;
         let (start, to_right, height) = match spot {
             Spot::Edge(edge) => {
                 let callout = self.pad.callout(edge);
@@ -773,12 +974,22 @@ impl View {
             }
         };
         let (gap, top) = label_row(spot);
+        let anchor = if let Spot::Corner(corner) = spot {
+            let bounds = self.pad.spot_box(corner);
+            if to_right {
+                bounds.x + bounds.w
+            } else {
+                bounds.x
+            }
+        } else {
+            start.0
+        };
         // The text begins beside the start of the line and stays in the window.
         let (text, x, width, out) = if to_right {
-            let text = start.0 + gap;
+            let text = anchor + gap;
             (text, text, LABEL.0.min(WIDTH - 12.0 - text), -1.0)
         } else {
-            let text = start.0 - gap;
+            let text = anchor - gap;
             let x = (text - LABEL.0).max(20.0);
             (text, x, text - x, 1.0)
         };
@@ -808,6 +1019,8 @@ impl View {
             Id::App(app) => self.app == app,
             Id::Spot(spot) => self.spot == spot,
             Id::Page(page) => self.page() == page,
+            Id::DoubleTapCorners => self.double_enabled(self.spot),
+            Id::Gesture(gesture) => self.gesture == gesture,
             Id::Tap(tile) => tile_of(&self.tap()) == tile,
             Id::Action(action) => self.edge().action == action,
             Id::Direction(reversed) => self.edge().reversed == reversed,
@@ -823,8 +1036,8 @@ impl View {
         let Some(app) = self.app.and_then(|i| self.config.apps.get(i)) else {
             return false;
         };
-        if matches!(id, Id::Tap(_) | Id::TapKeys) {
-            return app.tap(self.spot).is_none();
+        if matches!(id, Id::Tap(_) | Id::TapKeys) || (id == Id::Width && self.page() == Page::Tap) {
+            return !self.changes_tap(self.spot);
         }
         let change = app.edge(self.selected_edge());
         match id {
@@ -998,7 +1211,29 @@ impl View {
                 colors.text,
             );
         } else if self.page() == Page::Tap {
-            draw_tap_text(&mut p, &self.tap());
+            if let Some(seconds) = self.seek_seconds() {
+                let place = rect(440.0, 434.0, 256.0, 18.0);
+                p.text(
+                    tile_name(tile_of(&self.tap())),
+                    BOLD,
+                    13.0,
+                    Align::Left,
+                    place,
+                    colors.text,
+                );
+                p.text(
+                    &format!("{seconds} s"),
+                    BOLD,
+                    13.0,
+                    Align::Right,
+                    place,
+                    colors.text,
+                );
+            } else if matches!(self.spot, Spot::Edge(_))
+                || matches!(self.tap(), TapAction::Shortcut(_))
+            {
+                draw_tap_text(&mut p, &self.tap());
+            }
         } else if self.edge().action != Action::Off {
             let place = rect(440.0, 434.0, 256.0, 18.0);
             p.text("Width", BOLD, 13.0, Align::Left, place, colors.text);
@@ -1012,9 +1247,29 @@ impl View {
                 "the rest of the pad.",
             );
         }
-        if !self.general && matches!(self.spot, Spot::Corner(_)) {
-            let text = "Corners only have a tap";
-            p.text(text, FONT, 12.0, Align::Left, CORNER_NOTE, colors.dim);
+        if !self.general
+            && let Spot::Corner(corner) = self.spot
+        {
+            let width = self.config.corner_widths[corner as usize];
+            if self.gesture == Gesture::Hold {
+                let seconds = f32::from(self.config.hold_tenths[corner as usize]) / 10.0;
+                p.text(
+                    &format!("Hold   {seconds:.1} s"),
+                    BOLD,
+                    13.0,
+                    Align::Center,
+                    rect(440.0, 491.0, 256.0, 18.0),
+                    colors.text,
+                );
+            }
+            p.text(
+                &format!("Width   {width} mm"),
+                BOLD,
+                13.0,
+                Align::Center,
+                rect(440.0, 532.0, 256.0, 18.0),
+                colors.text,
+            );
         }
         if self.app.is_some() && !self.general {
             self.draw_status(&mut p);
@@ -1048,7 +1303,17 @@ impl View {
         } else {
             ("Same as all apps".to_string(), c.dim)
         };
-        p.text(&text, FONT, 12.0, Align::Left, STATUS, color);
+        let (text, place) = if matches!(self.spot, Spot::Corner(_)) {
+            let text = if self.is_changed() {
+                "Changed"
+            } else {
+                "Inherited"
+            };
+            (text.to_string(), rect(302.0, 394.0, 76.0, 20.0))
+        } else {
+            (text, STATUS)
+        };
+        p.text(&text, FONT, 12.0, Align::Left, place, color);
     }
 
     /// The line from a strip or a corner spot to the name of what it does.
@@ -1057,7 +1322,7 @@ impl View {
         let Some((place, line)) = self.label(spot) else {
             return;
         };
-        let tap = self.config.tap_in(self.app, spot);
+        let (gesture, tap) = self.label_action(spot);
         let bright = self.spot == spot || self.hover == Some(Id::Spot(spot));
         let lit = matches!(spot, Spot::Edge(edge) if self.pad.is_lit(edge));
         let (name, line_color) = if lit {
@@ -1093,7 +1358,7 @@ impl View {
             }
             Spot::Corner(_) => (
                 tile_name(tile_of(&tap)),
-                tap_hint(&tap),
+                tap_hint(&tap).replacen("Tap", gesture_name(gesture), 1),
                 None,
                 self.changes_tap(spot),
             ),
@@ -1132,6 +1397,26 @@ impl View {
                     Page::Tap => "Tap",
                 };
                 p.text(text, BOLD, 11.5, Align::Center, place, color);
+            }
+            Id::Gesture(gesture) => {
+                let color = p.button(place, 10.0, self.look(id), hover);
+                p.text(
+                    gesture_name(gesture),
+                    BOLD,
+                    11.5,
+                    Align::Center,
+                    place,
+                    color,
+                );
+            }
+            Id::DoubleTapCorners => {
+                let color = p.button(place, 12.0, self.look(id), hover);
+                let label = if self.double_enabled(self.spot) {
+                    "Double tap   On"
+                } else {
+                    "Double tap   Off"
+                };
+                p.text(label, BOLD, 13.0, Align::Center, place, color);
             }
             Id::Tap(tile) => {
                 let color = p.button(place, 12.0, self.look(id), hover);
@@ -1222,9 +1507,27 @@ impl View {
                 let color = p.button(place, 12.0, self.look(id), hover);
                 draw_tile(p, place, action_icon(action), action_name(action), color);
             }
-            Id::Width => {
+            Id::Width | Id::CornerWidth | Id::HoldTime => {
                 let c = p.colors;
-                let knob = self.knob(edge.width_mm);
+                let knob = if id == Id::HoldTime
+                    && let Spot::Corner(corner) = self.spot
+                {
+                    let share = f32::from(self.config.hold_tenths[corner as usize] - 5) / 45.0;
+                    (
+                        place.x + KNOB / 2.0 + share * (place.w - KNOB),
+                        place.y + place.h / 2.0,
+                    )
+                } else if id == Id::CornerWidth
+                    && let Spot::Corner(corner) = self.spot
+                {
+                    let share = f32::from(self.config.corner_widths[corner as usize] - 6) / 24.0;
+                    (
+                        place.x + KNOB / 2.0 + share * (place.w - KNOB),
+                        place.y + place.h / 2.0,
+                    )
+                } else {
+                    self.knob(edge.width_mm)
+                };
                 let track_y = place.y + (place.h - 6.0) / 2.0;
                 let rest = if hover { c.hover } else { c.control };
                 p.fill(rect(place.x, track_y, place.w, 6.0), 3.0, rest);
@@ -1309,10 +1612,10 @@ fn label_row(spot: Spot) -> (f32, f32) {
     match spot {
         Spot::Corner(Corner::TopLeft) => (30.0, 62.0),
         Spot::Edge(Edge::Left) => (60.0, 124.0),
-        Spot::Corner(Corner::BottomLeft) => (14.0, 232.0),
+        Spot::Corner(Corner::BottomLeft) => (8.0, 232.0),
         Spot::Edge(Edge::Bottom) => (60.0, 294.0),
         Spot::Edge(Edge::Top) => (55.0, 62.0),
-        Spot::Corner(Corner::TopRight) => (26.0, 148.0),
+        Spot::Corner(Corner::TopRight) => (14.0, 148.0),
         Spot::Edge(Edge::Right) => (55.0, 234.0),
         Spot::Corner(Corner::BottomRight) => (40.0, 322.0),
     }
@@ -1360,8 +1663,26 @@ fn draw_tap_text(p: &mut Painter, tap: &TapAction) {
     }
 }
 
+fn gesture_name(gesture: Gesture) -> &'static str {
+    match gesture {
+        Gesture::Tap => "Tap",
+        Gesture::DoubleTap => "Double tap",
+        Gesture::Hold => "Hold",
+    }
+}
+
+fn seek_with_seconds(action: TapAction, seconds: u32) -> TapAction {
+    if matches!(action, TapAction::SeekBackward(_)) {
+        TapAction::SeekBackward(seconds)
+    } else {
+        TapAction::SeekForward(seconds)
+    }
+}
+
 fn tile_of(tap: &TapAction) -> Tile {
     match tap {
+        TapAction::SeekBackward(_) => Tile::SeekBackward,
+        TapAction::SeekForward(_) => Tile::SeekForward,
         TapAction::Mute => Tile::Mute,
         TapAction::PlayPause => Tile::PlayPause,
         TapAction::Next => Tile::Next,
@@ -1373,6 +1694,8 @@ fn tile_of(tap: &TapAction) -> Tile {
 
 fn tile_name(tile: Tile) -> &'static str {
     match tile {
+        Tile::SeekBackward => "Seek back",
+        Tile::SeekForward => "Seek forward",
         Tile::Mute => "Mute",
         Tile::PlayPause => "Play",
         Tile::Next => "Next",
@@ -1384,6 +1707,8 @@ fn tile_name(tile: Tile) -> &'static str {
 
 fn tile_icon(tile: Tile) -> Icon {
     match tile {
+        Tile::SeekBackward => icons::LEFT,
+        Tile::SeekForward => icons::RIGHT,
         Tile::Mute => icons::MUTE,
         Tile::PlayPause => icons::PLAY_PAUSE,
         Tile::Next => icons::TRACK,
@@ -1396,6 +1721,8 @@ fn tile_icon(tile: Tile) -> Icon {
 /// What a tap does, for the line under a name.
 fn tap_hint(tap: &TapAction) -> String {
     let text = match tap {
+        TapAction::SeekBackward(seconds) => return format!("Tap to rewind {seconds} s"),
+        TapAction::SeekForward(seconds) => return format!("Tap to skip {seconds} s"),
         TapAction::Mute => "Tap to mute",
         TapAction::PlayPause => "Tap to pause",
         TapAction::Next => "Tap for next track",
@@ -2028,6 +2355,87 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn corner_bindings_are_independent_and_double_tap_can_be_disabled() {
+        let mut view = view();
+        view.select_spot(TOP_RIGHT);
+        view.choose_tap(Tile::PlayPause);
+        view.gesture = Gesture::DoubleTap;
+        view.choose_tap(Tile::SeekBackward);
+        assert!(view.step_slider(true));
+        view.change_corner(None);
+        assert!(!view.config.enabled(TOP_RIGHT, Gesture::DoubleTap));
+        view.change_corner(None);
+        assert_eq!(view.tap(), TapAction::SeekBackward(11));
+        view.gesture = Gesture::Hold;
+        view.choose_tap(Tile::Previous);
+        view.change_corner(Some(true));
+        assert_eq!(view.config.corner_widths, [12, 13, 12, 12]);
+        assert_eq!(view.tap(), TapAction::Previous);
+        view.gesture = Gesture::Tap;
+        assert_eq!(view.tap(), TapAction::PlayPause);
+    }
+
+    #[test]
+    fn hold_slider_changes_only_the_selected_corner() {
+        let mut view = view();
+        view.select_spot(TOP_RIGHT);
+        view.gesture = Gesture::Hold;
+        view.choose_tap(Tile::SeekForward);
+        view.focus = Id::HoldTime;
+        let slider = view.place(Id::HoldTime).unwrap();
+        view.begin_drag(slider.x);
+        assert_eq!(view.end_drag(), Some(true));
+        assert_eq!(view.config.hold_tenths, [30, 5, 30, 30]);
+        assert!(!view.step_slider(false));
+        assert!(view.step_slider(true));
+        assert_eq!(view.config.hold_tenths[1], 6);
+        assert_eq!(view.seek_seconds(), Some(10));
+        assert_eq!(view.config.corner_widths, [12; 4]);
+    }
+
+    #[test]
+    fn corner_width_slider_is_independent_of_seek_time() {
+        let mut view = view();
+        view.select_spot(TOP_RIGHT);
+        view.config.set_binding(
+            None,
+            TOP_RIGHT,
+            Gesture::Tap,
+            Some(TapAction::SeekForward(15)),
+        );
+        view.focus = Id::CornerWidth;
+        let slider = view.place(Id::CornerWidth).unwrap();
+        view.begin_drag(slider.x);
+        assert_eq!(view.config.corner_widths[1], 6);
+        view.drag_to(slider.x + slider.w);
+        assert_eq!(view.end_drag(), Some(true));
+        assert_eq!(view.config.corner_widths, [12, 30, 12, 12]);
+        assert!(view.step_slider(false));
+        assert_eq!(view.config.corner_widths[1], 29);
+        assert_eq!(view.seek_seconds(), Some(15));
+    }
+
+    #[test]
+    fn corner_seek_slider_covers_one_to_sixty_seconds() {
+        let mut view = view();
+        view.select_spot(TOP_RIGHT);
+        view.choose_tap(Tile::SeekForward);
+        assert_eq!(view.tap(), TapAction::SeekForward(10));
+        assert!(view.place(Id::Gesture(Gesture::DoubleTap)).is_some());
+        let slider = view.place(Id::Width).unwrap();
+        view.begin_drag(slider.x);
+        assert_eq!(view.tap(), TapAction::SeekForward(1));
+        view.drag_to(slider.x + slider.w);
+        assert_eq!(view.end_drag(), Some(true));
+        assert_eq!(view.tap(), TapAction::SeekForward(60));
+        assert!(!view.step_slider(true));
+        assert!(view.step_slider(false));
+        assert_eq!(view.tap(), TapAction::SeekForward(59));
+        view.select_spot(BOTTOM_LEFT);
+        assert_eq!(view.tap(), TapAction::Off);
     }
 
     #[test]
