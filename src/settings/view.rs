@@ -2500,12 +2500,9 @@ mod tests {
         assert_eq!(asked, ["program0.exe", "program1.exe", "new.exe"]);
     }
 
-    /// Writes pictures to `target/preview` for a person to look at.
-    #[test]
-    #[ignore = "writes files"]
-    fn preview() {
+    /// Windows in many states, each with a name and a scale.
+    fn examples() -> Vec<(&'static str, View, f32)> {
         crate::fonts::add();
-        std::fs::create_dir_all("target/preview").unwrap();
         let press = |view: &mut View, x, y| {
             view.touch((117.0, 72.0), &[Contact { id: 0, x, y }]);
             while view.step(0.016, true) {}
@@ -2659,7 +2656,7 @@ mod tests {
         windows_light.spot = Spot::Edge(Edge::Top);
         windows_light.config.top.action = Action::Windows;
         while windows_light.step(0.016, true) {}
-        for (name, mut view, scale) in [
+        vec![
             ("window-widths", widths, 1.0),
             ("window-off", off, 1.0),
             ("window-wide", wide, 1.0),
@@ -2679,7 +2676,29 @@ mod tests {
             ("window-tap-off", tap_off, 1.0),
             ("window-windows-dark", windows_dark, 1.0),
             ("window-windows-light", windows_light, 1.0),
-        ] {
+        ]
+    }
+
+    /// Writes pictures to `target/preview` for a person to look at.
+    #[test]
+    #[ignore = "writes files"]
+    fn preview() {
+        std::fs::create_dir_all("target/preview").unwrap();
+        for (name, mut view, scale) in examples() {
+            let canvas = view.draw(scale);
+            let pixels = canvas.pixels().iter();
+            let bytes: Vec<u8> = pixels.flat_map(|p| p.to_le_bytes()).collect();
+            let file = format!("{name}-{}x{}.bgra", canvas.width, canvas.height);
+            std::fs::write(format!("target/preview/{file}"), bytes).unwrap();
+        }
+    }
+
+    /// Prints how long a window takes to draw. Run it with
+    /// `cargo test --release drawing_speed -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "measures the drawing for some seconds"]
+    fn drawing_speed() {
+        for (name, mut view, scale) in examples() {
             let begin = std::time::Instant::now();
             view.draw(scale);
             let first = begin.elapsed();
@@ -2688,11 +2707,6 @@ mod tests {
                 view.draw(scale);
             }
             println!("{name}: first {first:?}, then {:?}", begin.elapsed() / 20);
-            let canvas = view.draw(scale);
-            let pixels = canvas.pixels().iter();
-            let bytes: Vec<u8> = pixels.flat_map(|p| p.to_le_bytes()).collect();
-            let file = format!("{name}-{}x{}.bgra", canvas.width, canvas.height);
-            std::fs::write(format!("target/preview/{file}"), bytes).unwrap();
         }
     }
 }
