@@ -175,18 +175,19 @@ pub fn icon(window: &Window, size: u32) -> Option<Picture> {
     let hwnd = window.hwnd();
     let target = uwp_child(hwnd).unwrap_or(hwnd);
     let program = foreground::owner(target).or_else(|| foreground::owner(hwnd));
-    let own = own_icon(hwnd).or_else(|| (target != hwnd).then(|| own_icon(target)).flatten());
-    let from_window = || own.and_then(|(icon, _)| draw_icon(icon, size));
-    let from_file = || {
-        let path = &program.as_ref()?.path;
-        store_icon(path, size).or_else(|| file_icon(path, size))
-    };
     // A minimized Store app is not in its window, which leaves only its host.
     if program.as_ref().is_some_and(hosts_store_apps)
         && let Some(icon) = hosted_icon(hwnd, size)
     {
         return Some(icon);
     }
+
+    let own = own_icon(hwnd).or_else(|| (target != hwnd).then(|| own_icon(target)).flatten());
+    let from_window = || own.and_then(|(icon, _)| draw_icon(icon, size));
+    let from_file = || {
+        let path = &program.as_ref()?.path;
+        store_icon(path, size).or_else(|| file_icon(path, size))
+    };
 
     // The icon of a window is often only 32 pixels wide, and the file has a
     // sharper one. But the file of a program like Python has the wrong icon.
@@ -692,9 +693,15 @@ fn icon_width(icon: HICON) -> u32 {
 /// The icon of an app from the Store. Its program file often has only a small one.
 fn store_icon(program: &Path, size: u32) -> Option<Picture> {
     let name = program.file_name()?.to_str()?;
-    let mut folders = program.ancestors().skip(1).take(4);
-    let folder = folders.find(|folder| folder.join(MANIFEST).is_file())?;
-    package_icon(folder, name, size)
+    // Looking only at the path keeps this free for every other program.
+    let is_package = |folder: &&Path| {
+        let parent = folder.parent().and_then(Path::file_name);
+        parent.is_some_and(|name| name.eq_ignore_ascii_case("WindowsApps"))
+    };
+    let folder = program.ancestors().skip(1).find(is_package)?;
+    let icon = package_icon(folder, &format!("{name}\""), size)?;
+    // A small one is no better than that of the window or the program file.
+    (icon.1 >= size.min(256)).then_some(icon.0)
 }
 
 /// The icon of the Store app that a window of the host belongs to.
@@ -703,7 +710,8 @@ fn hosted_icon(hwnd: HWND, size: u32) -> Option<Picture> {
     let id = unsafe { store.GetValue(&PKEY_AppUserModel_ID) }.ok()?;
     let id = id.to_string();
     let (family, app) = id.split_once('!')?;
-    package_icon(&package_folder(family)?, &format!("Id=\"{app}\""), size)
+    let icon = package_icon(&package_folder(family)?, &format!("Id=\"{app}\""), size)?;
+    Some(icon.0)
 }
 
 /// Where an installed package is, from the name of its family.
@@ -720,7 +728,7 @@ fn package_folder(family: &str) -> Option<PathBuf> {
             GetPackagesByPackageFamily(&family, &mut count, Some(start), &mut length, Some(buffer));
         found.ok().ok()?;
     }
-    let name = names.first()?;
+    let name = names.get(..count as usize)?.first()?;
     let mut path = [0; 1024];
     let mut length = path.len() as u32;
     let buffer = Some(PWSTR(path.as_mut_ptr()));
@@ -731,33 +739,44 @@ fn package_folder(family: &str) -> Option<PathBuf> {
     Some(String::from_utf16(path).ok()?.into())
 }
 
-/// The icon of the app in a package whose entry in the manifest has `key`.
-fn package_icon(folder: &Path, key: &str, size: u32) -> Option<Picture> {
+/// The icon of the app in a package whose entry in the manifest has `key`, and
+/// the width of its file.
+fn package_icon(folder: &Path, key: &str, size: u32) -> Option<(Picture, u32)> {
     let manifest = fs::read_to_string(folder.join(MANIFEST)).ok()?;
     let logo = folder.join(logo(&manifest, key)?);
     let stem = logo.file_stem()?.to_str()?.to_lowercase();
     let files = fs::read_dir(logo.parent()?).ok()?.flatten();
     // Few apps have an icon that is larger than 256 pixels.
     let least = size.min(256);
-    let (_, path) = files
+    // The smallest that is large enough, or else the largest.
+    let rank = |side: u32, plain: bool| (least.saturating_sub(side), !plain, side);
+    let (_, side, path) = files
         .filter_map(|file| {
             let name = file.file_name().to_str()?.to_lowercase();
-            let (side, plain) = logo_variant(name.strip_prefix(&stem)?)?;
-            (side >= least).then(|| ((!plain, side), file.path()))
+            let end = name.strip_prefix(&stem)?;
+            let (side, plain) = logo_variant(end)?;
+            Some((rank(side, plain), side, file.path()))
         })
         .min()?;
     let canvas = Canvas::from_file(&path, size as i32)?;
-    icon_picture(canvas.pixels().to_vec(), size, size)
+    Some((icon_picture(canvas.pixels().to_vec(), size, size)?, side))
 }
 
 /// The path of the logo of an app in the manifest of its package. The entry of
 /// the app has `key`, or else it is the first.
 fn logo(manifest: &str, key: &str) -> Option<PathBuf> {
     let key = key.to_lowercase();
-    let apps = || manifest.split("<Application ").skip(1);
+    // This leaves out `<Applications>`, which has them all.
+    let apps = || {
+        let parts = manifest.split("<Application").skip(1);
+        parts.filter(|part| part.starts_with(char::is_whitespace))
+    };
     let runs = |app: &&str| {
         let tag = app.split('>').next().unwrap_or_default();
-        tag.to_lowercase().contains(&key)
+        let tag = tag.to_lowercase();
+        // The name of another program can end in the same letters.
+        let starts = |(at, _)| tag[..at].ends_with([' ', '\t', '\r', '\n', '"', '/', '\\']);
+        tag.match_indices(&key).any(starts)
     };
     let app = apps().find(runs).or_else(|| apps().next())?;
     let (_, value) = app.split_once("Square44x44Logo=\"")?;
@@ -767,7 +786,11 @@ fn logo(manifest: &str, key: &str) -> Option<PathBuf> {
 /// The width of a logo, and whether it has no plate behind it, from the end of
 /// its file name. `None` if it has no width or is for another theme.
 fn logo_variant(end: &str) -> Option<(u32, bool)> {
-    if !end.ends_with(".png") || end.contains("contrast-") || end.contains("light") {
+    if !end.starts_with('.')
+        || !end.ends_with(".png")
+        || end.contains("contrast-")
+        || end.contains("light")
+    {
         return None;
     }
     let (_, side) = end.split_once("targetsize-")?;
@@ -1021,25 +1044,37 @@ mod tests {
 
     #[test]
     fn a_store_app_has_the_sharp_icon_from_its_package() {
-        let folder = std::env::temp_dir().join(format!("touchpad-icon-{}", std::process::id()));
+        let temp = std::env::temp_dir().join(format!("touchpad-icon-{}", std::process::id()));
+        let folder = temp.join("WindowsApps").join("Package");
         let assets = folder.join("Assets");
         fs::create_dir_all(&assets).unwrap();
-        let manifest = r#"<Application Id="A" Executable="other.exe"><uap:VisualElements
+        let manifest = r#"<Applications><Application
+            Id="A" Executable="NotMain.exe"><uap:VisualElements
             Square44x44Logo="Assets\Other.png"/></Application>
             <Application Id="B" Executable="App\Main.exe"><uap:VisualElements
-            Square44x44Logo="Assets\Logo.png"/></Application>"#;
+            Square44x44Logo="Assets\Logo.png"/></Application></Applications>"#;
         fs::write(folder.join("AppxManifest.xml"), manifest).unwrap();
         let png = include_bytes!("../../assets/settings.png");
         for name in ["Logo.png", "Logo.targetsize-256_altform-unplated.png"] {
             fs::write(assets.join(name), png).unwrap();
         }
-        let picture = store_icon(&folder.join("App/main.exe"), 64);
-        fs::remove_dir_all(&folder).unwrap();
+        let program = folder.join("App").join("main.exe");
+        let picture = store_icon(&program, 64);
+        fs::rename(
+            assets.join("Logo.targetsize-256_altform-unplated.png"),
+            assets.join("Logo.targetsize-48.png"),
+        )
+        .unwrap();
+        let small = store_icon(&program, 64);
+        let hosted = package_icon(&folder, "Id=\"B\"", 64);
+        fs::remove_dir_all(&temp).unwrap();
+        assert!(small.is_none());
+        assert_eq!(hosted.unwrap().1, 48);
         let picture = picture.unwrap();
         assert_eq!((picture.width, picture.height), (64, 64));
 
         assert_eq!(
-            logo(manifest, "OTHER.exe"),
+            logo(manifest, "NOTMAIN.exe\""),
             Some(r"Assets\Other.png".into())
         );
         assert_eq!(logo(manifest, "Id=\"B\""), Some(r"Assets\Logo.png".into()));
@@ -1059,6 +1094,7 @@ mod tests {
         for other in [
             ".png",
             ".scale-200.png",
+            "list.targetsize-256.png",
             ".targetsize-256.svg",
             ".targetsize-256_altform-lightunplated.png",
             ".targetsize-256_altform-unplated_contrast-black.png",
