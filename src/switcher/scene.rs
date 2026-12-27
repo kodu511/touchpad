@@ -1018,37 +1018,43 @@ mod tests {
 
     #[test]
     fn no_card_jumps_during_a_whole_slide() {
-        for count in [1, 2, 3, 4, 5, 7, 12] {
-            for direction in [1.0, -1.0] {
-                for cancel in [false, true] {
-                    // The last lift comes in the middle of the opening.
-                    for browse in [400, 90, 25] {
-                        let mut scene = scene(count);
-                        let mut before = scene.frame();
-                        for i in 0..browse + 90 {
-                            // About 8 cards per second, with two pauses.
-                            if i < browse && i % 150 < 100 {
-                                scene.drag(0.032 * direction);
-                            }
-                            if i == browse {
-                                leave(&mut scene, cancel);
-                            }
-                            scene.step(0.004);
-                            let after = scene.frame();
-                            let moved = longest_move(&before, &after);
-                            assert!(moved < 75.0, "{count} {direction} {browse} {i}: {moved}");
-                            before = after;
-                        }
-                        assert!(scene.is_done());
+        let slide = |count, direction: f32, cancel| {
+            // The last lift comes in the middle of the opening.
+            for browse in [400, 90, 25] {
+                let mut scene = scene(count);
+                let mut before = scene.frame();
+                for i in 0..browse + 90 {
+                    // About 8 cards per second, with two pauses.
+                    if i < browse && i % 150 < 100 {
+                        scene.drag(0.032 * direction);
+                    }
+                    if i == browse {
+                        leave(&mut scene, cancel);
+                    }
+                    scene.step(0.004);
+                    let after = scene.frame();
+                    let moved = longest_move(&before, &after);
+                    assert!(moved < 75.0, "{count} {direction} {browse} {i}: {moved}");
+                    before = after;
+                }
+                assert!(scene.is_done());
+            }
+        };
+        // Every slide runs on its own thread, as this is the slowest test.
+        std::thread::scope(|scope| {
+            for count in [1, 2, 3, 4, 5, 7, 12] {
+                for direction in [1.0, -1.0] {
+                    for cancel in [false, true] {
+                        scope.spawn(move || slide(count, direction, cancel));
                     }
                 }
             }
-        }
+        });
     }
 
     #[test]
     fn a_card_fades_out_before_it_changes_sides() {
-        for count in [2, 3, 4, 5, 7] {
+        let slide = |count| {
             let mut scene = scene(count);
             run(&mut scene, 0.3);
             let mut before = scene.frame();
@@ -1068,7 +1074,12 @@ mod tests {
                 assert!(moved < 40.0, "{count}: {moved}");
                 before = after;
             }
-        }
+        };
+        std::thread::scope(|scope| {
+            for count in [2, 3, 4, 5, 7] {
+                scope.spawn(move || slide(count));
+            }
+        });
     }
 
     #[test]
