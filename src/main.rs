@@ -16,6 +16,7 @@ mod foreground;
 mod gesture;
 mod keys;
 mod level;
+mod logo;
 mod media;
 mod record;
 mod settings;

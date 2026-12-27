@@ -26,7 +26,7 @@ use crate::canvas::Canvas;
 use crate::config::{Action, App, Config, ConfigFile, EdgeChange, without_numbers};
 use crate::shortcut::Shortcut;
 use crate::touchpad::{self, Input, Touchpad};
-use crate::{fonts, foreground, theme, tray};
+use crate::{fonts, foreground, logo, theme, tray};
 use view::{HEIGHT, Id, MARGIN, View, WIDTH, display_name, small_icon};
 
 /// Starts this window instead of the app.
@@ -83,7 +83,7 @@ pub fn run() -> Result<()> {
         last_frame: None,
     }));
 
-    let window = create_window(light)?;
+    let window = create_window()?;
     // Without touch input the window still works, but no edge lights up.
     if let Err(e) = touchpad::register(window) {
         eprintln!("Touches cannot be shown: {e}");
@@ -127,13 +127,13 @@ fn load(file: &mut ConfigFile) -> Result<Option<Config>> {
     Ok(None)
 }
 
-fn create_window(light: bool) -> Result<HWND> {
+fn create_window() -> Result<HWND> {
     unsafe {
         let class = WNDCLASSW {
             lpfnWndProc: Some(on_message),
             lpszClassName: CLASS,
             hCursor: LoadCursorW(None, IDC_ARROW)?,
-            hIcon: tray::draw_icon(32, light, false).icon(),
+            hIcon: logo::icon(32, false).icon(),
             ..Default::default()
         };
         RegisterClassW(&class);
