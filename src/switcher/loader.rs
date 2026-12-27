@@ -24,7 +24,7 @@ const MOST_PIXELS: u32 = 1_100_000;
 type Detail = u8;
 /// The smallest pictures, for cards far from the middle.
 const COARSEST: Detail = 2;
-const NO_PICTURE: Detail = Detail::MAX;
+pub const NO_PICTURE: Detail = Detail::MAX;
 
 pub enum Loaded {
     Picture(usize, Texture),

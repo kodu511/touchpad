@@ -120,10 +120,11 @@ struct AlphaTexture {
 }
 
 impl Texture {
-    /// `None` if the size does not fit the number of pixels.
+    /// `None` if the size does not fit the number of pixels, or is too large for
+    /// the fixed point numbers that `render_picture` counts with.
     pub fn new((width, height): (u32, u32), pixels: &[u32], detail: u8) -> Option<Self> {
         let count = width as usize * height as usize;
-        if count == 0 || count != pixels.len() {
+        if count == 0 || count != pixels.len() || width.max(height) > 16_384 {
             return None;
         }
         let mut bytes = Vec::with_capacity(count * 3 + 1);
@@ -935,6 +936,9 @@ impl CardRow {
     /// The pixels of `within` whose point is less than `size` from the middle.
     #[inline(always)]
     fn inside(&self, size: (f32, f32), within: Range<usize>) -> Range<usize> {
+        if size.0 <= 0.0 || size.1 <= 0.0 {
+            return within.end..within.end;
+        }
         let (start, end) = interior_span(
             self.u.0,
             self.u.1,
@@ -991,8 +995,11 @@ fn render_backdrop(
 /// Turns a number from 0 to 1 into 0 to 255.
 #[inline(always)]
 fn byte(value: f32) -> u32 {
-    // Safety: every caller clamps, so the value fits. Without the check the
-    // compiler can convert several at once.
+    // Unlike `clamp`, this turns a value that is not a number into 0.
+    #[allow(clippy::manual_clamp)]
+    let value = value.max(0.0).min(1.0);
+    // Safety: the value fits. Without a check the compiler can convert several
+    // at once.
     unsafe { (value * 255.0 + 0.5).to_int_unchecked::<i32>() as u32 }
 }
 
@@ -1220,10 +1227,10 @@ fn render_around(
             let halo = halo * opacity;
             let keep = (1.0 - alpha) * (1.0 / 255.0);
             let old = |shift: u32| (below[i] >> shift & 0xFF) as i32 as f32 * keep;
-            let a = byte((alpha + old(24)).clamp(0.0, 1.0));
-            let r = byte((GREEN[0] * halo + old(16)).clamp(0.0, 1.0)).min(a);
-            let g = byte((GREEN[1] * halo + old(8)).clamp(0.0, 1.0)).min(a);
-            let b = byte((GREEN[2] * halo + old(0)).clamp(0.0, 1.0)).min(a);
+            let a = byte(alpha + old(24));
+            let r = byte(GREEN[0] * halo + old(16)).min(a);
+            let g = byte(GREEN[1] * halo + old(8)).min(a);
+            let b = byte(GREEN[2] * halo + old(0)).min(a);
             result[i] = a << 24 | r << 16 | g << 8 | b;
         }
         chunk.copy_from_slice(&result[..chunk.len()]);

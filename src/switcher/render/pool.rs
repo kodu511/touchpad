@@ -1,6 +1,7 @@
 //! Threads that draw parts of a frame at the same time.
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle, Thread};
 
@@ -23,6 +24,8 @@ struct State {
     wake: Condvar,
     /// How many helpers still work on the job.
     busy: AtomicUsize,
+    /// Whether the task panicked on a helper.
+    failed: AtomicBool,
 }
 
 struct Job {
@@ -42,6 +45,7 @@ impl Pool {
             }),
             wake: Condvar::new(),
             busy: AtomicUsize::new(0),
+            failed: AtomicBool::new(false),
         });
         let count = thread::available_parallelism().map_or(4, |n| n.get());
         let threads = (1..count.min(MOST))
@@ -63,10 +67,11 @@ impl Pool {
     }
 
     /// Calls `task` once on every thread, with the number of the thread, and
-    /// returns when all are done.
-    pub fn run(&self, task: &(dyn Fn(usize) + Sync)) {
+    /// returns when all are done. Panics if a helper did.
+    pub fn run(&mut self, task: &(dyn Fn(usize) + Sync)) {
         // Safety: no helper uses the task after `busy` is 0, and this function
-        // does not return or unwind before that.
+        // does not return or unwind before that. Nobody else can start a task
+        // meanwhile, because `self` is borrowed mutably.
         let task: &'static Task = unsafe { std::mem::transmute(task) };
         self.state.busy.store(self.threads.len(), Ordering::Release);
         {
@@ -79,6 +84,9 @@ impl Pool {
         let wait = Wait(&self.state);
         task(0);
         drop(wait);
+        if self.state.failed.swap(false, Ordering::Relaxed) {
+            panic!("A drawing thread failed");
+        }
     }
 }
 
@@ -126,19 +134,12 @@ fn help(id: usize, state: &State) {
             seen = job.number;
             (task, job.caller.clone())
         };
-        let done = Done(state, caller);
-        task(id);
-        drop(done);
-    }
-}
-
-/// Reports the end of a task, even if it panics.
-struct Done<'a>(&'a State, Thread);
-
-impl Drop for Done<'_> {
-    fn drop(&mut self) {
-        if self.0.busy.fetch_sub(1, Ordering::AcqRel) == 1 {
-            self.1.unpark();
+        // The thread has to go on, or the next task would wait for it forever.
+        if catch_unwind(AssertUnwindSafe(|| task(id))).is_err() {
+            state.failed.store(true, Ordering::Relaxed);
+        }
+        if state.busy.fetch_sub(1, Ordering::AcqRel) == 1 {
+            caller.unpark();
         }
     }
 }
@@ -149,7 +150,7 @@ mod tests {
 
     #[test]
     fn every_thread_runs_every_task_once() {
-        let pool = Pool::new();
+        let mut pool = Pool::new();
         for _ in 0..200 {
             let calls = [const { AtomicUsize::new(0) }; MOST];
             pool.run(&|id| {
@@ -160,5 +161,20 @@ mod tests {
             assert_eq!(calls.iter().sum::<usize>(), expected);
             assert!(calls[..expected].iter().all(|&count| count == 1));
         }
+    }
+
+    #[test]
+    fn the_pool_works_again_after_a_panic() {
+        let mut pool = Pool::new();
+        if pool.threads.is_empty() {
+            return;
+        }
+        let fail = |id| assert_eq!(id, 0, "expected in this test");
+        assert!(catch_unwind(AssertUnwindSafe(|| pool.run(&fail))).is_err());
+        let calls = AtomicUsize::new(0);
+        pool.run(&|_| {
+            calls.fetch_add(1, Ordering::Relaxed);
+        });
+        assert_eq!(calls.into_inner(), pool.threads.len() + 1);
     }
 }

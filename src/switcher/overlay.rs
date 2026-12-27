@@ -15,7 +15,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{Result, w};
 
 use super::Place;
-use super::loader::{Loaded, Loader, picture_size};
+use super::loader::{Loaded, Loader, NO_PICTURE, picture_size};
 use super::render::{Renderer, Texture};
 use super::scene::{Card, Scene, card_size};
 use super::windows::{self as open, Window};
@@ -558,9 +558,13 @@ impl Overlay {
         while let Ok(loaded) = deck.loader.loaded.try_recv() {
             let result = match loaded {
                 Loaded::Picture(index, picture) => {
-                    renderer.set_picture(index, picture);
-                    renderer.reduce_picture(index, deck.loader.wanted(index));
-                    deck.scene.picture_arrived(index);
+                    // The user may have moved far away from the card meanwhile.
+                    let wanted = deck.loader.wanted(index);
+                    if wanted != NO_PICTURE {
+                        renderer.set_picture(index, picture);
+                        renderer.reduce_picture(index, wanted);
+                        deck.scene.picture_arrived(index);
+                    }
                     Ok(())
                 }
                 Loaded::Icon(index, icon) => renderer.set_icon(index, &icon),
