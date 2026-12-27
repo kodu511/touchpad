@@ -25,7 +25,6 @@ const ICON_ID: u32 = 1;
 const WM_ICON: u32 = WM_APP;
 const WM_NOTIFY_USER: u32 = WM_APP + 1;
 const WM_SETTINGS_CHANGED: u32 = WM_APP + 2;
-const WM_UPDATED: u32 = WM_APP + 3;
 const CLASS: PCWSTR = w!("TouchpadTray");
 
 const SETTINGS: usize = 1;
@@ -69,7 +68,7 @@ enum Kind {
     #[default]
     Warning,
     Info,
-    /// A click on the notification installs the update.
+    /// A click on the notification restarts the app to update it.
     Update,
 }
 
@@ -155,14 +154,16 @@ impl Tray {
 fn updater(window: isize, shared: Arc<Shared>) -> Updater {
     let enabled = shared.check_for_updates.clone();
     let updater = Updater::new(move |news| match news {
-        News::Available(version) => shared.show(
+        News::Ready(version) => shared.show(
             window,
-            &format!("Version {version} is available. Click here to install it."),
+            &format!(
+                "Version {version} is ready. Click here to restart touchpad and update, \
+                 or it installs when you quit."
+            ),
             Kind::Update,
         ),
         News::Current => shared.show(window, "You have the newest version.", Kind::Info),
         News::Failed(text) => shared.show(window, &text, Kind::Warning),
-        News::Installed => post(window, WM_UPDATED),
     });
     // A build made while developing must not offer to replace itself.
     if !cfg!(debug_assertions) {
@@ -235,17 +236,15 @@ extern "system" fn on_message(
                 with_state(|state| state.run(window, choice, status));
             } else if lparam.0 as u32 == NIN_BALLOONUSERCLICK {
                 with_state(|state| {
-                    if state.shared.notice.lock().unwrap().kind == Kind::Update {
-                        state.updater.iter().for_each(Updater::install);
+                    let kind = state.shared.notice.lock().unwrap().kind;
+                    if kind == Kind::Update {
+                        state.restart_to_update(window);
                     }
                 });
             }
         }
         WM_NOTIFY_USER => {
             with_state(|state| state.show_notice(window));
-        }
-        WM_UPDATED => {
-            with_state(|state| state.close(window, Request::Restart));
         }
         WM_SETTINGS_CHANGED => {
             with_state(|state| (state.tell)(Request::ReloadSettings));
@@ -269,8 +268,8 @@ extern "system" fn on_message(
 fn open_menu(window: HWND, paused: bool, status: Status) -> usize {
     let (update, enabled) = match status {
         Status::Idle => ("Check for updates".to_string(), MF_ENABLED),
-        Status::Busy => ("Updating".to_string(), MF_GRAYED),
-        Status::Available(version) => (format!("Update to {version}"), MF_ENABLED),
+        Status::Busy => ("Checking for updates".to_string(), MF_GRAYED),
+        Status::Ready(version) => (format!("Restart to update to {version}"), MF_ENABLED),
     };
     let checked = if paused { MF_CHECKED } else { MF_UNCHECKED };
     let mut cursor = POINT::default();
@@ -302,16 +301,28 @@ impl State {
                 self.shared.paused.fetch_xor(true, Ordering::Relaxed);
                 self.update_icon(window, NIM_MODIFY);
             }
-            UPDATE => {
-                if let Some(updater) = &self.updater {
-                    match status {
-                        Status::Available(_) => updater.install(),
-                        _ => updater.check_now(),
-                    }
+            UPDATE => match status {
+                Status::Ready(_) => self.restart_to_update(window),
+                _ => self.updater.iter().for_each(Updater::check_now),
+            },
+            QUIT => {
+                if let Some(Err(e)) = self.updater.as_ref().map(Updater::install) {
+                    eprintln!("The update was not installed: {e}");
                 }
+                self.close(window, Request::Quit);
             }
-            QUIT => self.close(window, Request::Quit),
             _ => {}
+        }
+    }
+
+    fn restart_to_update(&self, window: HWND) {
+        match self.updater.as_ref().map(Updater::install) {
+            Some(Ok(true)) => self.close(window, Request::Restart),
+            Some(Err(e)) => {
+                let text = format!("The update was not installed. {e}");
+                self.shared.show(window.0 as isize, &text, Kind::Warning);
+            }
+            Some(Ok(false)) | None => {}
         }
     }
 

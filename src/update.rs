@@ -1,5 +1,5 @@
-//! Finds a newer release on GitHub and replaces the `.exe` with it. Nothing is
-//! downloaded until the user asks for it.
+//! Finds a newer release on GitHub and downloads it next to the `.exe`. It takes
+//! the place of the `.exe` when the user restarts or quits the app.
 
 use std::ffi::c_void;
 use std::fmt;
@@ -20,9 +20,7 @@ use windows::core::{HSTRING, PCWSTR, w};
 const HOST: PCWSTR = w!("github.com");
 /// The network is often not ready right after signing in.
 const FIRST_CHECK: Duration = Duration::from_secs(60);
-const DAY: Duration = Duration::from_secs(24 * 60 * 60);
-/// How soon to look again after a check failed or while checks are off.
-const RETRY: Duration = Duration::from_secs(60 * 60);
+const EVERY: Duration = Duration::from_secs(4 * 60 * 60);
 /// No answer is larger than this. The `.exe` has about 2 MB.
 const LIMIT: usize = 64 * 1024 * 1024;
 
@@ -48,7 +46,7 @@ impl fmt::Display for Version {
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, PartialEq)]
 struct Release {
     version: Version,
     /// The SHA-256 of the `.exe` in lowercase hex.
@@ -56,12 +54,11 @@ struct Release {
 }
 
 pub enum News {
-    Available(Version),
+    /// This version is downloaded and can be installed.
+    Ready(Version),
     /// The user asked, and there is nothing newer.
     Current,
     Failed(String),
-    /// The new `.exe` is in place, and the app has to restart.
-    Installed,
 }
 
 /// What the menu shows.
@@ -69,7 +66,7 @@ pub enum News {
 pub enum Status {
     Idle,
     Busy,
-    Available(Version),
+    Ready(Version),
 }
 
 /// Copies share one state.
@@ -77,7 +74,8 @@ pub enum Status {
 pub struct Updater(Arc<Shared>);
 
 struct Shared {
-    release: Mutex<Option<Release>>,
+    /// The version that waits in `new_file`.
+    ready: Mutex<Option<Version>>,
     busy: AtomicBool,
     tell: Box<dyn Fn(News) + Send + Sync>,
 }
@@ -86,7 +84,7 @@ impl Updater {
     /// `tell` runs on a thread of the updater.
     pub fn new(tell: impl Fn(News) + Send + Sync + 'static) -> Self {
         Self(Arc::new(Shared {
-            release: Mutex::new(None),
+            ready: Mutex::new(None),
             busy: AtomicBool::new(false),
             tell: Box::new(tell),
         }))
@@ -96,34 +94,28 @@ impl Updater {
         if self.0.busy.load(Ordering::Relaxed) {
             return Status::Busy;
         }
-        match &*self.0.release.lock().unwrap() {
-            Some(release) => Status::Available(release.version),
+        match *self.0.ready.lock().unwrap() {
+            Some(version) => Status::Ready(version),
             None => Status::Idle,
         }
     }
 
-    /// Looks for a release once a day while `enabled` is true.
+    /// Looks for a release every few hours while `enabled` is true.
     pub fn watch(&self, enabled: Arc<AtomicBool>) {
         let updater = self.clone();
         thread::spawn(move || {
             thread::sleep(FIRST_CHECK);
-            updater.alone(clean_up);
+            updater.alone(|| updater.clean_up());
             loop {
-                let mut wait = RETRY;
                 if enabled.load(Ordering::Relaxed) {
                     // Offline is normal for a laptop, so failures stay quiet.
                     match updater.alone(|| updater.check()) {
-                        Some(Ok(new)) => {
-                            wait = DAY;
-                            if let Some(version) = new {
-                                (updater.0.tell)(News::Available(version));
-                            }
-                        }
+                        Some(Ok(Some(version))) => (updater.0.tell)(News::Ready(version)),
                         Some(Err(e)) => eprintln!("Could not check for updates: {e}"),
-                        None => {}
+                        _ => {}
                     }
                 }
-                thread::sleep(wait);
+                thread::sleep(EVERY);
             }
         });
     }
@@ -133,11 +125,11 @@ impl Updater {
         let updater = self.clone();
         thread::spawn(move || {
             let news = match updater.alone(|| updater.check()) {
-                // Another check or an update is running and tells the user itself.
+                // Another check is running, and it tells the user what it finds.
                 None => return,
-                Some(Err(e)) => News::Failed(format!("Could not check for updates. {e}")),
+                Some(Err(e)) => News::Failed(format!("The update failed. {e}")),
                 Some(Ok(_)) => match updater.status() {
-                    Status::Available(version) => News::Available(version),
+                    Status::Ready(version) => News::Ready(version),
                     _ => News::Current,
                 },
             };
@@ -145,41 +137,54 @@ impl Updater {
         });
     }
 
-    /// The user asked for the release that was found.
-    pub fn install(&self) {
-        let updater = self.clone();
-        thread::spawn(move || {
-            let release = updater.0.release.lock().unwrap().clone();
-            let Some(release) = release else { return };
-            let news = match updater.alone(|| install(&release)) {
-                None => return,
-                Some(Err(e)) => News::Failed(format!("The update failed. {e}")),
-                Some(Ok(())) => News::Installed,
-            };
-            (updater.0.tell)(news);
-        });
+    /// Puts the downloaded release in place. Returns false if there is none.
+    pub fn install(&self) -> io::Result<bool> {
+        let install = || {
+            if self.0.ready.lock().unwrap().is_none() {
+                return Ok(false);
+            }
+            swap(&env::current_exe()?).map(|()| true)
+        };
+        self.alone(install).unwrap_or(Ok(false))
     }
 
-    /// Returns the version if this check is the first to find it.
+    /// Downloads a newer release. Returns its version if it is new since the
+    /// last check.
     fn check(&self) -> Result<Option<Version>, String> {
-        let found = latest()?;
-        if found.version <= Version::current() {
+        let release = latest()?;
+        let ready = *self.0.ready.lock().unwrap();
+        if release.version <= ready.unwrap_or(Version::current()) {
             return Ok(None);
         }
-        let version = found.version;
-        let before = self.0.release.lock().unwrap().replace(found);
-        Ok(before
-            .is_none_or(|release| release.version != version)
-            .then_some(version))
+        let program = download(&release)?;
+        // The file of an earlier download is not whole while this one is written.
+        *self.0.ready.lock().unwrap() = None;
+        env::current_exe()
+            .and_then(|current| save(&new_file(&current), &program))
+            .map_err(|e| format!("The new version could not be saved: {e}"))?;
+        *self.0.ready.lock().unwrap() = Some(release.version);
+        Ok(Some(release.version))
+    }
+
+    /// Deletes what earlier updates left. The old `.exe` was still running when
+    /// the new one started, so this has to wait a little.
+    fn clean_up(&self) {
+        let Ok(current) = env::current_exe() else {
+            return;
+        };
+        let _ = fs::remove_file(old_file(&current));
+        if self.0.ready.lock().unwrap().is_none() {
+            let _ = fs::remove_file(new_file(&current));
+        }
     }
 
     /// Returns `None` if other work is in progress.
     fn alone<T>(&self, work: impl FnOnce() -> T) -> Option<T> {
-        if self.0.busy.swap(true, Ordering::Relaxed) {
+        if self.0.busy.swap(true, Ordering::Acquire) {
             return None;
         }
         let result = work();
-        self.0.busy.store(false, Ordering::Relaxed);
+        self.0.busy.store(false, Ordering::Release);
         Some(result)
     }
 }
@@ -224,22 +229,17 @@ fn download(release: &Release) -> Result<Vec<u8>, String> {
     Ok(program)
 }
 
-fn install(release: &Release) -> Result<(), String> {
-    let program = download(release)?;
-    env::current_exe()
-        .and_then(|current| replace(&current, &program))
-        .map_err(|e| format!("The file could not be replaced: {e}"))
+fn save(path: &Path, program: &[u8]) -> io::Result<()> {
+    let mut file = File::create(path)?;
+    file.write_all(program)?;
+    file.sync_all()
 }
 
 /// Windows lets a running `.exe` be renamed but not overwritten or deleted.
-fn replace(current: &Path, program: &[u8]) -> io::Result<()> {
-    let (new, old) = (new_file(current), old_file(current));
-    let mut file = File::create(&new)?;
-    file.write_all(program)?;
-    file.sync_all()?;
-    drop(file);
+fn swap(current: &Path) -> io::Result<()> {
+    let old = old_file(current);
     fs::rename(current, &old)?;
-    fs::rename(&new, current).inspect_err(|_| {
+    fs::rename(new_file(current), current).inspect_err(|_| {
         let _ = fs::rename(&old, current);
     })
 }
@@ -250,15 +250,6 @@ fn new_file(current: &Path) -> PathBuf {
 
 fn old_file(current: &Path) -> PathBuf {
     current.with_extension("old.exe")
-}
-
-/// Deletes what an update left. The old `.exe` was still running when the new
-/// one started, so this has to wait a little.
-fn clean_up() {
-    if let Ok(current) = env::current_exe() {
-        let _ = fs::remove_file(old_file(&current));
-        let _ = fs::remove_file(new_file(&current));
-    }
 }
 
 fn sha256(data: &[u8]) -> Result<String, String> {
@@ -414,11 +405,15 @@ mod tests {
         fs::write(&current, "one").unwrap();
         // A second update replaces what the first one left.
         for (new, old) in [("two", "one"), ("three", "two")] {
-            replace(&current, new.as_bytes()).unwrap();
+            save(&new_file(&current), new.as_bytes()).unwrap();
+            swap(&current).unwrap();
             assert_eq!(fs::read_to_string(&current).unwrap(), new);
             assert_eq!(fs::read_to_string(old_file(&current)).unwrap(), old);
             assert!(!new_file(&current).exists());
         }
+        // Without a new file the current one stays.
+        assert!(swap(&current).is_err());
+        assert_eq!(fs::read_to_string(&current).unwrap(), "three");
         fs::remove_dir_all(&folder).unwrap();
     }
 
@@ -427,6 +422,7 @@ mod tests {
         let updater = Updater::new(|_| {});
         assert_eq!(updater.alone(|| updater.alone(|| ())), Some(None));
         assert_eq!(updater.alone(|| 1), Some(1));
+        assert!(!updater.install().unwrap(), "nothing was downloaded");
     }
 
     /// Downloads the newest release and checks it, without installing it.

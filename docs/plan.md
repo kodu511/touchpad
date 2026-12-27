@@ -54,13 +54,13 @@ A click can arrive just before the report of the lift, or only after the next fi
 - The level bar can be turned off.
 - Each program can also turn gestures off. The list of programs starts empty, and an old `disabled_apps` list still works.
 - Start with Windows is on by default.
-- Checking for updates is on by default. The check only tells the user, and an update is installed only after a click.
+- Checking for updates is on by default. A new version is downloaded in the background and installed when the user restarts or quits the app.
 
 The settings window shows a 3D touchpad covered in dots. The dots under a finger rise and turn green, and a strip lights up where it is touched. Clicking a strip, a corner spot or a label selects it. Slide and Tap switch between the two settings of an edge, and a corner has only taps. Tiles choose the action, a slider chooses the width, and buttons choose the direction. A tap shortcut is recorded by clicking the field with its keys. The sensitivity can be changed only in the settings file. The text uses Archivo Expanded, which is built into the `.exe` under the SIL Open Font License. Changes apply immediately. The window follows the Windows light or dark theme.
 
 A row of programs at the top of the window chooses what the settings are for. **All** is the normal setup, and each other button is one program with its icon. The selected program shows its name. Programs that do not fit leave the row from the end, except the selected one, and a `+3` button lists them. The plus button lists the programs that are open and adds one, and with a program selected it can also remove it. For a program, a line under the touchpad says whether the open page has a change, with an Undo button, and a switch turns gestures off in it, which makes the settings below faint. A choice that comes from the normal setup has a dashed outline, a width from the normal setup has a hollow knob, and an edge or corner with a change has a green dot on the touchpad. Adding or removing a program saves the file at once.
 
-The tray menu has Settings, Pause, Check for updates and Quit. When a new version is known, the third item is Update to that version.
+The tray menu has Settings, Pause, Check for updates and Quit. When a new version is known, the third item is Restart to update to that version.
 
 ## Programs
 
@@ -95,7 +95,7 @@ The track action shows no level. It shows "No next track" or "No previous track"
 | Programs | The program in front is found by its file name and the product name in its version information, when a finger lands. The changes of that program are merged into a full set of settings, so the recognizer and the actions never know about programs. |
 | Settings window | A separate process started from the same `.exe`. Closing it frees its memory. |
 | Saved settings | A text file in `%APPDATA%\touchpad`. |
-| Updates | `update.rs` reads `update.txt` from the newest release with WinHTTP, one minute after the start and then once a day. The file has the version and the SHA-256 of the `.exe`. Windows lets a running `.exe` be renamed, so the old one becomes `touchpad.old.exe`, the new one takes its place, and the app restarts. The new copy deletes the old file after a minute. The checksum finds a damaged download, but it comes from the same place as the `.exe`, so it does not protect against a stolen GitHub account. |
+| Updates | `update.rs` reads `update.txt` from the newest release with WinHTTP, one minute after the start and then every 4 hours. The file has the version and the SHA-256 of the `.exe`. A new version is saved as `touchpad.new.exe`. Windows lets a running `.exe` be renamed, so when the user restarts or quits the app, the old one becomes `touchpad.old.exe` and the new one takes its place. The new copy deletes the old file after a minute. The checksum finds a damaged download, but it comes from the same place as the `.exe`, so it does not protect against a stolen GitHub account. |
 
 The `.exe` includes the Visual C++ runtime, so it needs nothing installed.
 

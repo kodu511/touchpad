@@ -42,9 +42,9 @@ Changes work on the next touch. The settings are saved in `%APPDATA%\touchpad\co
 
 ### Updates
 
-The app looks for a new version once a day and shows a notification when there is one. Click the notification, or choose Update in the taskbar icon's menu, to install it. The app downloads the new `touchpad.exe`, compares its SHA-256 checksum with the one in the release, replaces the old file and starts again. Your settings stay.
+The app looks for a new version a minute after it starts and then every 4 hours. It downloads a new version in the background, compares its SHA-256 checksum with the one in the release, and shows a notification. Click the notification, or choose Restart to update in the taskbar icon's menu. If you do neither, the update installs the next time you choose Quit. Your settings stay.
 
-Choose Check for updates in the menu to look right away. To stop the daily check, turn off Check for updates in the settings. Versions before 0.3.0 cannot update themselves, so download 0.3.0 by hand.
+Choose Check for updates in the menu to look right away. To stop the automatic check, turn off Check for updates in the settings. Versions before 0.3.0 cannot update themselves, so download 0.3.0 by hand.
 
 ### Finding a spot in a video
 
@@ -101,7 +101,7 @@ The app has been tested on one laptop, a Lenovo 83F5. If it does not work on you
 
 ## Privacy
 
-The app collects nothing. It connects only to GitHub, once a day to look for a new version, and to download one when you choose to. You can turn the daily check off in the settings. It notices that a key was pressed, so it can ignore palms while you type, but it never reads which key.
+The app collects nothing. It connects only to GitHub, to look for new versions and download them. You can turn that off in the settings. It notices that a key was pressed, so it can ignore palms while you type, but it never reads which key.
 
 ## Remove
 
