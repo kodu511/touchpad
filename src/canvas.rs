@@ -276,9 +276,14 @@ impl Canvas {
     /// Shows the canvas as the content of a layered window, including its
     /// transparency. Without a position the window stays where it is.
     pub fn show_on(&self, window: HWND, position: Option<POINT>) -> Result<()> {
+        self.show_faded(window, position, 1.0)
+    }
+
+    /// Like `show_on`, with an opacity from 0 to 1 for the whole window.
+    pub fn show_faded(&self, window: HWND, position: Option<POINT>, opacity: f32) -> Result<()> {
         let blend = BLENDFUNCTION {
             BlendOp: AC_SRC_OVER as u8,
-            SourceConstantAlpha: 255,
+            SourceConstantAlpha: (opacity * 255.0).round() as u8,
             AlphaFormat: AC_SRC_ALPHA as u8,
             ..Default::default()
         };

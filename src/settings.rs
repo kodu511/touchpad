@@ -25,6 +25,7 @@ use windows::core::{HSTRING, PCWSTR, PWSTR, Result, w};
 use crate::canvas::Canvas;
 use crate::config::{Action, App, Config, ConfigFile, EdgeChange, without_numbers};
 use crate::shortcut::Shortcut;
+use crate::splash::Splash;
 use crate::touchpad::{self, Input, Touchpad};
 use crate::{fonts, foreground, logo, theme, tray};
 use view::{HEIGHT, Id, MARGIN, View, WIDTH, display_name, small_icon};
@@ -57,7 +58,8 @@ fn with_state<T>(run: impl FnOnce(&mut State) -> T) -> Option<T> {
     STATE.with(|state| state.try_borrow_mut().ok()?.as_mut().map(run))
 }
 
-pub fn run() -> Result<()> {
+/// Closes `splash` once the window is open, and opens on the same screen.
+pub fn run(splash: Option<Splash>) -> Result<()> {
     if let Ok(open) = unsafe { FindWindowW(CLASS, None) } {
         unsafe {
             let _ = ShowWindow(open, SW_RESTORE);
@@ -83,7 +85,10 @@ pub fn run() -> Result<()> {
         last_frame: None,
     }));
 
-    let window = create_window()?;
+    let corner = splash.as_ref().map(Splash::corner).unwrap_or_default();
+    let window = create_window(corner)?;
+    // Only now, because Windows would bring another program to the front.
+    drop(splash);
     // Without touch input the window still works, but no edge lights up.
     if let Err(e) = touchpad::register(window) {
         eprintln!("Touches cannot be shown: {e}");
@@ -127,7 +132,8 @@ fn load(file: &mut ConfigFile) -> Result<Option<Config>> {
     Ok(None)
 }
 
-fn create_window() -> Result<HWND> {
+/// The window goes to the middle of the screen that has `corner`.
+fn create_window(corner: POINT) -> Result<HWND> {
     unsafe {
         let class = WNDCLASSW {
             lpfnWndProc: Some(on_message),
@@ -142,8 +148,8 @@ fn create_window() -> Result<HWND> {
             CLASS,
             w!("touchpad settings"),
             STYLE,
-            CW_USEDEFAULT,
-            CW_USEDEFAULT,
+            corner.x,
+            corner.y,
             0,
             0,
             None,

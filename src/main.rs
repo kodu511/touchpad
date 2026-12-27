@@ -21,6 +21,7 @@ mod media;
 mod record;
 mod settings;
 mod shortcut;
+mod splash;
 mod startup;
 mod switcher;
 mod tap;
@@ -57,8 +58,14 @@ fn main() {
         return;
     }
     if std::env::args().nth(1).as_deref() == Some(settings::ARGUMENT) {
-        if let Err(e) = settings::run() {
+        if let Err(e) = settings::run(None) {
             tell(&format!("The settings window could not open: {e}"));
+        }
+        return;
+    }
+    if std::env::args().nth(1).as_deref() == Some(splash::ARGUMENT) {
+        if let Err(e) = splash::run(&std::env::args().skip(2).collect::<Vec<_>>()) {
+            eprintln!("The start animation or the settings window could not open: {e}");
         }
         return;
     }
@@ -75,7 +82,8 @@ fn main() {
         }
         return;
     }
-    match app::run() {
+    let signed_in = std::env::args().nth(1).as_deref() == Some(startup::ARGUMENT);
+    match app::run(!signed_in) {
         Ok(app::End::Quit) => {}
         Ok(app::End::Restart) => {
             // The new copy refuses to start while this one holds the name.
