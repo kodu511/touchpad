@@ -77,9 +77,14 @@ pub fn in_front(windows: &[Window]) -> Option<usize> {
         .or_else(|| listed(representative(front)))
 }
 
-/// A picture of the visible frame, made smaller to fit into `limit` if needed.
-/// `None` if the window is minimized, hangs, protects its content or is empty.
-pub fn picture(window: &Window, limit: (u32, u32)) -> Option<Picture> {
+/// Calls `make` with the size and the pixels of a picture of the visible frame,
+/// made smaller to fit into `limit` if needed. The alpha has no meaning. `None`
+/// if the window is minimized, hangs, protects its content or is empty.
+pub fn picture<T>(
+    window: &Window,
+    limit: (u32, u32),
+    make: impl FnOnce(u32, u32, &[u32]) -> T,
+) -> Option<T> {
     let hwnd = window.hwnd();
     // PrintWindow would wait for a window that hangs, so it has to answer first.
     if unsafe { IsIconic(hwnd) }.as_bool() || ask(hwnd, WM_NULL, 0, 200).is_none() {
@@ -148,16 +153,11 @@ pub fn picture(window: &Window, limit: (u32, u32)) -> Option<Picture> {
         }
     }
     drop(ddb);
-    let mut pixels: Vec<u32> = small.pixels().iter().map(|&p| p | OPAQUE).collect();
-    if pixels.iter().all(|&p| p == OPAQUE) {
+    let pixels = small.pixels();
+    if pixels.iter().all(|&p| p | OPAQUE == OPAQUE) {
         return None;
     }
-    pixels.shrink_to_fit();
-    Some(Picture {
-        width: out_w,
-        height: out_h,
-        pixels,
-    })
+    Some(make(out_w, out_h, pixels))
 }
 
 /// The icon of the window, or of its program, about `size` pixels wide.
@@ -761,7 +761,7 @@ mod tests {
             frame: RECT::default(),
             minimized: false,
         };
-        assert!(picture(&gone, (100, 100)).is_none());
+        assert!(picture(&gone, (100, 100), |_, _, _| ()).is_none());
         assert!(icon(&gone, 32).is_none());
         assert!(!activate(&gone));
     }

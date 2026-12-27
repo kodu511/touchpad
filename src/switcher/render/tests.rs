@@ -24,11 +24,18 @@ fn noise(width: u32, height: u32) -> Picture {
     })
 }
 
+fn set_picture(renderer: &mut Renderer, index: usize, picture: &Picture) {
+    let size = (picture.width, picture.height);
+    if let Some(texture) = Texture::new(size, &picture.pixels, 0) {
+        renderer.set_picture(index, texture);
+    }
+}
+
 /// A renderer with one window, which has a red picture.
 fn red() -> Renderer {
     let mut renderer = Renderer::new(None, SIZE).unwrap();
     renderer.clear(1);
-    renderer.set_picture(0, &flat(80, 60, RED)).unwrap();
+    set_picture(&mut renderer, 0, &flat(80, 60, RED));
     renderer
 }
 
@@ -88,7 +95,7 @@ fn a_card_at_its_window_is_an_exact_copy() {
     let mut renderer = Renderer::new(None, SIZE).unwrap();
     let picture = noise(80, 60);
     renderer.clear(1);
-    renderer.set_picture(0, &picture).unwrap();
+    set_picture(&mut renderer, 0, &picture);
     let result = draw(&mut renderer, &card(|_| ()));
     for y in 0..SIZE.1 {
         for x in 0..SIZE.0 {
@@ -133,7 +140,7 @@ fn a_card_without_a_picture_shows_the_icon_on_the_surface() {
     assert_close(result.at(100, 88), 0xFF_2F_33_38, 2);
 
     // The picture fades in over it.
-    renderer.set_picture(0, &flat(80, 60, RED)).unwrap();
+    set_picture(&mut renderer, 0, &flat(80, 60, RED));
     let half = card(|c| c.picture = 0.5);
     let result = draw(&mut renderer, &half);
     assert_close(result.at(100, 60), 0xFF_64_0A_94, 1);
@@ -167,7 +174,7 @@ fn the_shadow_and_the_glow_lie_around_the_card() {
 fn no_channel_is_larger_than_the_alpha() {
     let mut renderer = Renderer::new(None, (640, 400)).unwrap();
     renderer.clear(5);
-    renderer.set_picture(0, &noise(320, 200)).unwrap();
+    set_picture(&mut renderer, 0, &noise(320, 200));
     renderer.set_icon(1, &noise(48, 48)).unwrap();
     renderer.set_title(0, &noise(100, 20)).unwrap();
     let window = Card {
@@ -235,11 +242,11 @@ fn bad_input_is_ignored() {
         pixels: vec![0; 80 * 60],
     };
     for bad in [&flat(0, 0, 0), &flat(0, 9, 0), &flat(9, 0, 0), &short] {
-        renderer.set_picture(0, bad).unwrap();
+        set_picture(&mut renderer, 0, bad);
         renderer.set_icon(0, bad).unwrap();
         renderer.set_title(0, bad).unwrap();
     }
-    renderer.set_picture(1, &good).unwrap();
+    set_picture(&mut renderer, 1, &good);
     renderer.set_icon(usize::MAX, &good).unwrap();
     renderer.set_title(9, &good).unwrap();
     let result = draw(&mut renderer, &card(|_| ()));
@@ -268,4 +275,75 @@ fn an_icon_fits_the_card() {
     assert_eq!(icon_size((48.0, 48.0), (400.0, 192.0)), (48.0, 48.0));
     assert_eq!(icon_size((48.0, 24.0), (4000.0, 3000.0)), (96.0, 48.0));
     assert_eq!(icon_size((100.0, 100.0), (400.0, 50.0)).0.round(), 30.0);
+}
+
+/// Prints how long each part of a frame takes on one thread.
+#[test]
+#[ignore = "measures time"]
+fn frame_time() {
+    use std::time::Instant;
+    let (w, h) = (2560u32, 1600u32);
+    let cards = (0..10)
+        .map(|_| Card {
+            place: None,
+            aspect: 1.6,
+        })
+        .collect();
+    let mut scene = Scene::new((w as f32, h as f32), 1.5, cards, false, true);
+    let mut renderer = Renderer::new(None, (w, h)).unwrap();
+    renderer.clear(10);
+    for i in 0..10 {
+        set_picture(&mut renderer, i, &noise(1100, 688));
+        scene.picture_arrived(i);
+    }
+    for _ in 0..60 {
+        scene.step(0.016);
+    }
+    scene.drag(1.0);
+    scene.step(0.016);
+    scene.step(0.016);
+    let frame = scene.frame();
+    println!("{} dots, {} cards", frame.dots.len(), frame.cards.len());
+    let mut pixels = vec![0u32; (w * h) as usize];
+    let mut best = |label: &str, frame: &Frame| {
+        let prepared = PreparedFrame::new(frame, &renderer.windows, w, h, 1.5);
+        let time = (0..15)
+            .map(|_| {
+                let began = Instant::now();
+                render_rows(&prepared, &renderer.windows, &mut pixels, w as usize, 0);
+                began.elapsed().as_secs_f64() * 1000.0
+            })
+            .fold(f64::MAX, f64::min);
+        println!("{label:<12} {time:6.2} ms");
+    };
+    best("all", &frame);
+    let empty = Frame {
+        dim: frame.dim,
+        ..Default::default()
+    };
+    best("backdrop", &empty);
+    best(
+        "+ dots",
+        &Frame {
+            dots: frame.dots.clone(),
+            ..empty.clone()
+        },
+    );
+    best(
+        "+ cards",
+        &Frame {
+            cards: frame.cards.clone(),
+            ..empty.clone()
+        },
+    );
+    for card in &frame.cards {
+        let label = format!("+ card {}", card.index);
+        best(
+            &label,
+            &Frame {
+                cards: vec![*card],
+                ..empty.clone()
+            },
+        );
+    }
 }

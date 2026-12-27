@@ -1,16 +1,15 @@
-//! Draws the deck on the CPU in horizontal bands, across a small worker pool,
-//! and blits each band to a DWM-composited overlay window.
+//! Draws the deck on the CPU, in strips on several threads, and copies the strips
+//! to an overlay window. What another card hides is never drawn.
 //!
 //! No Direct3D, DXGI, or GPU driver DLLs are loaded, keeping memory under a few
 //! megabytes even at high resolutions and freeing everything immediately on close.
 
+mod pool;
 mod screen;
 #[cfg(test)]
 mod tests;
 
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
-use std::thread::{self, JoinHandle};
+use std::ops::Range;
 
 use windows::Win32::Foundation::HWND;
 use windows::core::Result;
@@ -57,6 +56,9 @@ const BACKDROP_B: u32 = 0x09;
 
 /// Perspective span subdivision length for fast card interiors.
 const SPAN: usize = 16;
+/// How many pixels the soft parts are computed for at once. It fills one AVX2
+/// register.
+const LANES: usize = 8;
 
 /// 4x4 Bayer matrix normalized to `[-0.5/255, +0.5/255]` for branchless dithering.
 const BAYER: [f32; 16] = [
@@ -81,21 +83,25 @@ const BAYER: [f32; 16] = [
 pub struct Renderer {
     screen: Screen,
     windows: Vec<Textures>,
-    pool: Option<Pool>,
+    /// How dark the last frame was, and the rows where it had more than the
+    /// darkness. `None` if there is no last frame.
+    last: Option<(f32, Range<u32>)>,
 }
 
 /// The textures of one window. A missing one is drawn as nothing.
 #[derive(Default)]
 struct Textures {
-    picture: Option<OpaqueTexture>,
+    picture: Option<Texture>,
     icon: Option<AlphaTexture>,
     title: Option<AlphaTexture>,
 }
 
 /// An opaque 24-bit BGR texture with up to two smaller mip levels (1/2 and 1/4)
 /// so scaled cards stay sharp while using 25% less memory than 32-bit BGRA.
-struct OpaqueTexture {
+pub struct Texture {
     levels: Vec<BgrLevel>,
+    /// How often its sides were halved, from the size of the card.
+    detail: u8,
 }
 
 struct BgrLevel {
@@ -113,20 +119,23 @@ struct AlphaTexture {
     pixels: Vec<u32>,
 }
 
-impl OpaqueTexture {
-    fn new(picture: &Picture) -> Self {
-        let count = picture.width as usize * picture.height as usize;
+impl Texture {
+    /// `None` if the size does not fit the number of pixels.
+    pub fn new((width, height): (u32, u32), pixels: &[u32], detail: u8) -> Option<Self> {
+        let count = width as usize * height as usize;
+        if count == 0 || count != pixels.len() {
+            return None;
+        }
         let mut bytes = Vec::with_capacity(count * 3 + 1);
-        for &p in &picture.pixels {
-            bytes.push((p & 0xFF) as u8);
-            bytes.push(((p >> 8) & 0xFF) as u8);
-            bytes.push(((p >> 16) & 0xFF) as u8);
+        for p in pixels {
+            let [b, g, r, _] = p.to_le_bytes();
+            bytes.extend_from_slice(&[b, g, r]);
         }
         bytes.push(0);
         let mut levels = Vec::with_capacity(3);
         levels.push(BgrLevel {
-            width: picture.width,
-            height: picture.height,
+            width,
+            height,
             bytes,
         });
         // Generate up to 2 mip levels (1/2 and 1/4) for smooth minification.
@@ -137,11 +146,19 @@ impl OpaqueTexture {
             }
             levels.push(prev.half());
         }
-        Self { levels }
+        Some(Self { levels, detail })
+    }
+
+    /// Frees the levels that are sharper than needed.
+    fn reduce(&mut self, detail: u8) {
+        while self.detail < detail && self.levels.len() > 1 {
+            self.levels.remove(0);
+            self.detail += 1;
+        }
     }
 
     #[inline]
-    fn level(&self, lod: f32) -> &BgrLevel {
+    fn level(&self, lod: f32) -> Option<&BgrLevel> {
         let idx = if lod < 0.5 {
             0
         } else if lod < 1.5 {
@@ -149,7 +166,11 @@ impl OpaqueTexture {
         } else {
             2
         };
-        &self.levels[idx.min(self.levels.len() - 1)]
+        // Drawing mixes neighbours, so a picture one pixel wide is not usable.
+        let usable = |level: &&BgrLevel| level.width > 1 && level.height > 1;
+        self.levels[..=idx.min(self.levels.len() - 1)]
+            .iter()
+            .rfind(usable)
     }
 }
 
@@ -300,16 +321,16 @@ impl Renderer {
     /// Creates the overlay surface and worker threads. Without a window it draws
     /// into memory, for `read`.
     pub fn new(window: Option<HWND>, size: (u32, u32)) -> Result<Self> {
-        let pool = window.map(|_| Pool::new());
         Ok(Self {
             screen: Screen::new(window, size)?,
             windows: Vec::new(),
-            pool,
+            last: None,
         })
     }
 
     /// Changes the size of the overlay, for another monitor.
     pub fn resize(&mut self, size: (u32, u32)) -> Result<()> {
+        self.last = None;
         self.screen.resize(size)
     }
 
@@ -320,15 +341,21 @@ impl Renderer {
         self.windows.resize_with(count, Textures::default);
     }
 
-    pub fn set_picture(&mut self, index: usize, picture: &Picture) -> Result<()> {
-        let count = picture.width as usize * picture.height as usize;
-        if let Some(window) = self.windows.get_mut(index)
-            && count > 0
-            && count == picture.pixels.len()
-        {
-            window.picture = Some(OpaqueTexture::new(picture));
+    pub fn set_picture(&mut self, index: usize, picture: Texture) {
+        if let Some(window) = self.windows.get_mut(index) {
+            window.picture = Some(picture);
         }
-        Ok(())
+    }
+
+    /// Frees what a picture has beyond `detail`. The largest number frees all.
+    pub fn reduce_picture(&mut self, index: usize, detail: u8) {
+        if let Some(window) = self.windows.get_mut(index) {
+            if detail == u8::MAX {
+                window.picture = None;
+            } else if let Some(picture) = &mut window.picture {
+                picture.reduce(detail);
+            }
+        }
     }
 
     pub fn set_icon(&mut self, index: usize, icon: &Picture) -> Result<()> {
@@ -359,28 +386,43 @@ impl Renderer {
         self.screen.wait();
     }
 
-    /// Draws a frame band by band and blits it to the overlay.
+    /// Draws a frame and shows it. Rows that did not change are left alone.
     pub fn draw(&mut self, frame: &Frame, scale: f32) -> Result<()> {
         let (width, height) = self.screen.size();
         let prepared = PreparedFrame::new(frame, &self.windows, width, height, scale);
-        let pool = self.pool.as_ref();
-        let windows = &self.windows;
-        self.screen.render_bands(|band, y0, rows| {
-            if let Some(pool) = pool
-                && rows >= 32
-                && width >= 256
-            {
-                pool.render_band(&prepared, windows, band, width as usize, y0, rows);
-            } else {
-                render_slice(&prepared, windows, band, width as usize, y0, y0, rows);
+        let busy = prepared.rows();
+        let rows = match self.last.take() {
+            Some((dim, last)) if dim == frame.dim => {
+                last.start.min(busy.start)..last.end.max(busy.end)
             }
-        })
+            _ => 0..height,
+        };
+        let windows = &self.windows;
+        self.screen.draw(rows, &|pixels, y| {
+            render_rows(&prepared, windows, pixels, width as usize, y as usize);
+        })?;
+        self.last = Some((frame.dim, busy));
+        Ok(())
     }
 
     /// The last frame (for unit tests).
     #[cfg(test)]
     pub fn read(&self) -> Result<Picture> {
         self.screen.read()
+    }
+}
+
+impl PreparedFrame {
+    /// The rows that have more than the darkness.
+    fn rows(&self) -> Range<u32> {
+        let dots = self.dots.iter().map(|dot| (dot.y0, dot.y1));
+        let cards = self.cards.iter().map(|card| (card.y0, card.y1));
+        let titles = self.titles.iter().map(|title| (title.y0, title.y1));
+        let (start, end) = dots
+            .chain(cards)
+            .chain(titles)
+            .fold((self.height, 0), |a, b| (a.0.min(b.0), a.1.max(b.1)));
+        start as u32..end as u32
     }
 }
 
@@ -421,8 +463,11 @@ struct PreparedCard {
     half_h: f32,
     quad_w: f32,
     quad_h: f32,
-    inner_w: f32,
-    inner_h: f32,
+    /// Inside these, across the full height without the corners and across the
+    /// full width without them, a card is only its face.
+    inner: [(f32, f32); 2],
+    /// Outside of this a card is only its shadow and its halo.
+    outer: (f32, f32),
     radius: f32,
     unit: f32,
     opacity: f32,
@@ -432,7 +477,6 @@ struct PreparedCard {
     picture_mix: f32,
     half_icon: (f32, f32),
     lod: f32,
-    affine: bool,
     max_pixel: f32,
 }
 
@@ -637,8 +681,12 @@ fn prepare_card(
     };
     let pixel_margin_u = 2.0 / smallest.0.max(1e-6);
     let pixel_margin_v = 2.0 / smallest.1.max(1e-6);
-    let inner_w = (half_w - radius - rim_pad - pixel_margin_u).max(0.0);
-    let inner_h = (half_h - radius - rim_pad - pixel_margin_v).max(0.0);
+    let (side, top) = (rim_pad + pixel_margin_u, rim_pad + pixel_margin_v);
+    let inner = [
+        (half_w - radius - side, half_h - top),
+        (half_w - side, half_h - radius - top),
+    ]
+    .map(|(w, h)| (w.max(0.0), h.max(0.0)));
 
     // Choose mip level matching `MipLODBias = -0.4` from `deck.hlsl`.
     let lod = if let Some(pic) = window.and_then(|w| w.picture.as_ref()) {
@@ -649,8 +697,9 @@ fn prepare_card(
     } else {
         0.0
     };
-    let affine = inv[2][0].abs() < 1e-8 && inv[2][1].abs() < 1e-8;
     let max_pixel = 1.0 / smallest.0.min(smallest.1).max(1e-6);
+    let border = if card.glow > 0.0 { 2.5 * unit } else { 0.0 };
+    let beyond = border + 1.6 * max_pixel;
 
     Some(PreparedCard {
         index: card.index,
@@ -665,8 +714,8 @@ fn prepare_card(
         half_h,
         quad_w,
         quad_h,
-        inner_w,
-        inner_h,
+        inner,
+        outer: (half_w + beyond, half_h + beyond),
         radius,
         unit,
         opacity: card.opacity,
@@ -676,7 +725,6 @@ fn prepare_card(
         picture_mix,
         half_icon: (icon_sz.0 * 0.5, icon_sz.1 * 0.5),
         lod,
-        affine,
         max_pixel,
     })
 }
@@ -709,49 +757,197 @@ fn invert_3x3(m: [[f32; 3]; 3]) -> Option<[[f32; 3]; 3]> {
     ])
 }
 
-/// Renders rows `slice_y0..(slice_y0 + slice_rows)` into `band`, where `band`
-/// starts at screen row `band_y0`.
-fn render_slice(
+/// Draws the rows from `top` on that fit into `pixels`.
+fn render_rows(
     frame: &PreparedFrame,
     windows: &[Textures],
-    band: &mut [u32],
+    pixels: &mut [u32],
     width: usize,
-    band_y0: u32,
-    slice_y0: u32,
-    slice_rows: u32,
+    top: usize,
 ) {
-    let sy0 = slice_y0 as usize;
-    let sy1 = sy0 + slice_rows as usize;
-    let by0 = band_y0 as usize;
-    let slice_start = (sy0 - by0) * width;
-    let slice_end = (sy1 - by0) * width;
-    let pixels = &mut band[slice_start..slice_end];
+    #[cfg(target_arch = "x86_64")]
+    if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
+        // Safety: the processor has what the function needs.
+        unsafe { render_rows_avx2(frame, windows, pixels, width, top) };
+        return;
+    }
+    render_rows_on(frame, windows, pixels, width, top);
+}
 
-    // 1. Backdrop
-    render_backdrop(pixels, width, frame.height, sy0, sy1, frame.dim);
+/// The same code, but the compiler may use the wider instructions.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+fn render_rows_avx2(
+    frame: &PreparedFrame,
+    windows: &[Textures],
+    pixels: &mut [u32],
+    width: usize,
+    top: usize,
+) {
+    render_rows_on(frame, windows, pixels, width, top);
+}
 
-    // 2. Floor dots
-    for dot in &frame.dots {
-        if dot.y1 > sy0 && dot.y0 < sy1 {
-            render_dot(pixels, width, sy0, sy1, dot);
+#[inline(always)]
+fn render_rows_on(
+    frame: &PreparedFrame,
+    windows: &[Textures],
+    pixels: &mut [u32],
+    width: usize,
+    top: usize,
+) {
+    let bottom = top + pixels.len() / width;
+    let hits = |y0: usize, y1: usize| y1 > top && y0 < bottom;
+    let mut dots = Vec::with_capacity(256);
+    dots.extend(frame.dots.iter().filter(|dot| hits(dot.y0, dot.y1)));
+    let mut cards = Vec::with_capacity(frame.cards.len());
+    // What each card hides, from the back to the front.
+    let mut hidden = Vec::with_capacity(frame.cards.len());
+
+    for (row, y) in pixels.chunks_exact_mut(width).zip(top..) {
+        cards.clear();
+        hidden.clear();
+        for card in &frame.cards {
+            if (card.y0..card.y1).contains(&y)
+                && let Some(line) = CardRow::new(card, y)
+            {
+                if card.opacity >= 1.0 && !line.face.is_empty() {
+                    hidden.push(line.face.clone());
+                }
+                cards.push((card, line, hidden.len()));
+            }
+        }
+
+        for part in Gaps::new(0..width, &hidden) {
+            render_backdrop(row, part, y, width, frame.height, frame.dim);
+        }
+        for dot in &dots {
+            if (dot.y0..dot.y1).contains(&y) {
+                for part in Gaps::new(dot.x0..dot.x1, &hidden) {
+                    render_dot(row, part, y, dot);
+                }
+            }
+        }
+        for (card, line, in_front) in &cards {
+            let window = windows.get(card.index);
+            render_card(row, y, card, line, window, &hidden[*in_front..]);
+        }
+        for title in &frame.titles {
+            if (title.y0..title.y1).contains(&y)
+                && let Some(texture) = windows.get(title.index).and_then(|w| w.title.as_ref())
+            {
+                render_title(row, y, title, texture);
+            }
         }
     }
+}
 
-    // 3. Cards (back to front)
-    for card in &frame.cards {
-        if card.y1 > sy0 && card.y0 < sy1 {
-            render_card(pixels, width, sy0, sy1, card, windows.get(card.index));
+/// The parts of a range that nothing hides, from left to right.
+struct Gaps<'a> {
+    left: Range<usize>,
+    hidden: &'a [Range<usize>],
+}
+
+impl<'a> Gaps<'a> {
+    #[inline(always)]
+    fn new(whole: Range<usize>, hidden: &'a [Range<usize>]) -> Self {
+        Self {
+            left: whole,
+            hidden,
         }
     }
+}
 
-    // 4. Titles
-    for title in &frame.titles {
-        if title.y1 > sy0
-            && title.y0 < sy1
-            && let Some(tex) = windows.get(title.index).and_then(|w| w.title.as_ref())
-        {
-            render_title(pixels, width, sy0, sy1, title, tex);
+impl Iterator for Gaps<'_> {
+    type Item = Range<usize>;
+
+    #[inline(always)]
+    fn next(&mut self) -> Option<Range<usize>> {
+        while let Some(over) = self.hidden.iter().find(|h| h.contains(&self.left.start)) {
+            self.left.start = over.end;
         }
+        if self.left.is_empty() {
+            return None;
+        }
+        let start = self.left.start;
+        let mut end = self.left.end;
+        for over in self.hidden {
+            if over.start > start {
+                end = end.min(over.start);
+            }
+        }
+        self.left.start = end;
+        Some(start..end)
+    }
+}
+
+/// One row of a card. The point of the card at a pixel is `(u / q, v / q)`, and
+/// each of the three is a start and a step per pixel.
+struct CardRow {
+    u: (f32, f32),
+    v: (f32, f32),
+    q: (f32, f32),
+    /// Everything, with the shadow and the halo.
+    whole: Range<usize>,
+    /// The card with its edge.
+    card: Range<usize>,
+    /// Only the face, with no edge in it.
+    face: Range<usize>,
+}
+
+impl CardRow {
+    #[inline(always)]
+    fn new(card: &PreparedCard, y: usize) -> Option<Self> {
+        let py = y as f32 + 0.5;
+        let (start, end) = if card.clip_polygon {
+            scanline_quad_span(&card.corners, py, card.x0, card.x1)
+        } else {
+            (card.x0, card.x1)
+        };
+        if start >= end {
+            return None;
+        }
+        let line = |i: usize| (card.inv[i][1] * py + card.inv[i][2], card.inv[i][0]);
+        let mut row = Self {
+            u: line(0),
+            v: line(1),
+            q: line(2),
+            whole: start..end,
+            card: start..end,
+            face: end..end,
+        };
+        let outline = row.inside(card.outer, start..end);
+        if outline.is_empty() {
+            // The row passes above or below the card, or misses its thin edge.
+            row.card = end..end;
+            row.face = end..end;
+            return Some(row);
+        }
+        // Rounding may have cut off a pixel of the edge.
+        row.card = outline.start.saturating_sub(1).max(start)..(outline.end + 1).min(end);
+        let [a, b] = card.inner.map(|size| row.inside(size, row.card.clone()));
+        row.face = if a.len() > b.len() { a } else { b };
+        if row.face.is_empty() {
+            row.face = row.card.end..row.card.end;
+        }
+        Some(row)
+    }
+
+    /// The pixels of `within` whose point is less than `size` from the middle.
+    #[inline(always)]
+    fn inside(&self, size: (f32, f32), within: Range<usize>) -> Range<usize> {
+        let (start, end) = interior_span(
+            self.u.0,
+            self.u.1,
+            self.v.0,
+            self.v.1,
+            self.q.0,
+            self.q.1,
+            size.0,
+            size.1,
+            within.start,
+            within.end,
+        );
+        start..end
     }
 }
 
@@ -760,44 +956,48 @@ fn dither(x: usize, y: usize) -> f32 {
     BAYER[((y & 3) << 2) | (x & 3)]
 }
 
+#[inline(always)]
 fn render_backdrop(
-    pixels: &mut [u32],
+    row: &mut [u32],
+    part: Range<usize>,
+    y: usize,
     width: usize,
     height: usize,
-    sy0: usize,
-    sy1: usize,
     dim: f32,
 ) {
     if dim <= 0.0 {
-        pixels.fill(0);
+        row[part].fill(0);
         return;
     }
-    let inv_w = 2.0 / width as f32;
-    let inv_h = 2.0 / height as f32;
-    let dim_255 = dim * 255.0;
-    for y in sy0..sy1 {
-        let my = (y as f32 + 0.5) * inv_h - 1.0;
-        let base_y = 0.69 + 0.055 * my * my;
-        let bayer_row = (y & 3) << 2;
-        let row = &mut pixels[(y - sy0) * width..(y - sy0 + 1) * width];
-        let mut mx = 0.5 * inv_w - 1.0;
-        for (x, dst) in row.iter_mut().enumerate() {
-            let alpha = (dim * (base_y + 0.055 * mx * mx) + BAYER[bayer_row | (x & 3)] * dim)
-                .clamp(0.0, 1.0);
-            let a = (alpha * 255.0 + 0.5) as u32;
-            let r = (BACKDROP[0] * alpha * 255.0 + 0.5) as u32;
-            let g = (BACKDROP[1] * alpha * 255.0 + 0.5) as u32;
-            let b = (BACKDROP[2] * alpha * 255.0 + 0.5) as u32;
-            *dst = (a << 24) | (r.min(a) << 16) | (g.min(a) << 8) | b.min(a);
-            mx += inv_w;
+    let step = 2.0 / width as f32;
+    let my = (y as f32 + 0.5) * 2.0 / height as f32 - 1.0;
+    let base = 0.69 + 0.055 * my * my;
+    let mut x = part.start;
+    for chunk in row[part].chunks_mut(LANES) {
+        let grain: [f32; LANES] = std::array::from_fn(|i| dither(x + i, y));
+        let mut result = [0u32; LANES];
+        for i in 0..LANES {
+            let mx = (x as f32 + i as f32 + 0.5) * step - 1.0;
+            let alpha = (dim * (base + 0.055 * mx * mx + grain[i])).clamp(0.0, 1.0);
+            let a = byte(alpha);
+            let [r, g, b] = [0, 1, 2].map(|c| byte(BACKDROP[c] * alpha).min(a));
+            result[i] = a << 24 | r << 16 | g << 8 | b;
         }
-        let _ = dim_255;
+        chunk.copy_from_slice(&result[..chunk.len()]);
+        x += LANES;
     }
 }
 
-fn render_dot(pixels: &mut [u32], width: usize, sy0: usize, sy1: usize, dot: &PreparedDot) {
-    let y0 = dot.y0.max(sy0);
-    let y1 = dot.y1.min(sy1);
+/// Turns a number from 0 to 1 into 0 to 255.
+#[inline(always)]
+fn byte(value: f32) -> u32 {
+    // Safety: every caller clamps, so the value fits. Without the check the
+    // compiler can convert several at once.
+    unsafe { (value * 255.0 + 0.5).to_int_unchecked::<i32>() as u32 }
+}
+
+#[inline(always)]
+fn render_dot(row: &mut [u32], part: Range<usize>, y: usize, dot: &PreparedDot) {
     let r = dot.radius;
     let inv_r = 1.0 / r;
     let unlit = dot.lit <= 0.004;
@@ -805,11 +1005,10 @@ fn render_dot(pixels: &mut [u32], width: usize, sy0: usize, sy1: usize, dot: &Pr
 
     if unlit {
         let op = dot.opacity;
-        for y in y0..y1 {
+        {
             let dy = (y as f32 + 0.5) - dot.cy;
             let dy2 = dy * dy;
-            let row = &mut pixels[(y - sy0) * width..];
-            for (x, dst) in row.iter_mut().enumerate().take(dot.x1).skip(dot.x0) {
+            for (x, dst) in part.clone().zip(&mut row[part]) {
                 let dx = (x as f32 + 0.5) - dot.cx;
                 let d2 = dx * dx + dy2;
                 if d2 > max_d2 {
@@ -830,11 +1029,10 @@ fn render_dot(pixels: &mut [u32], width: usize, sy0: usize, sy1: usize, dot: &Pr
     let inv_glow = 1.0 / (r * GLOW_REACH);
     let lit = dot.lit;
     let op = dot.opacity;
-    for y in y0..y1 {
+    {
         let dy = (y as f32 + 0.5) - dot.cy;
         let dy2 = dy * dy;
-        let row = &mut pixels[(y - sy0) * width..];
-        for (x, dst) in row.iter_mut().enumerate().take(dot.x1).skip(dot.x0) {
+        for (x, dst) in part.clone().zip(&mut row[part]) {
             let dx = (x as f32 + 0.5) - dot.cx;
             let d2 = dx * dx + dy2;
             if d2 > max_d2 {
@@ -880,117 +1078,173 @@ fn render_dot(pixels: &mut [u32], width: usize, sy0: usize, sy1: usize, dot: &Pr
     }
 }
 
+#[inline(always)]
 fn render_card(
-    pixels: &mut [u32],
-    width: usize,
-    sy0: usize,
-    sy1: usize,
+    row: &mut [u32],
+    y: usize,
     card: &PreparedCard,
+    line: &CardRow,
     window: Option<&Textures>,
+    hidden: &[Range<usize>],
 ) {
-    let y0 = card.y0.max(sy0);
-    let y1 = card.y1.min(sy1);
-    let pic_level = window
+    let level = window
         .and_then(|w| w.picture.as_ref())
-        .map(|p| p.level(card.lod));
+        .and_then(|p| p.level(card.lod));
     let icon = window.and_then(|w| w.icon.as_ref());
-    let fast_picture = pic_level.is_some()
-        && card.picture_mix >= 0.999
-        && card.inner_w > 0.0
-        && card.inner_h > 0.0;
-    let fast_surface =
-        card.picture_mix <= 0.001 && icon.is_none() && card.inner_w > 0.0 && card.inner_h > 0.0;
+    let CardRow {
+        whole,
+        card: edge,
+        face,
+        ..
+    } = line;
 
-    let inv = card.inv;
-    let shade_i = (card.shade.clamp(0.0, 1.0) * 256.0 + 0.5) as u32;
-    let op_i = (card.opacity.clamp(0.0, 1.0) * 256.0 + 0.5) as u32;
-
-    for y in y0..y1 {
-        let py = y as f32 + 0.5;
-        let (rx0, rx1) = if card.clip_polygon {
-            scanline_quad_span(&card.corners, py, card.x0, card.x1)
-        } else {
-            (card.x0, card.x1)
-        };
-        if rx0 >= rx1 {
-            continue;
-        }
-        let row = &mut pixels[(y - sy0) * width..];
-
-        let u_row = inv[0][1] * py + inv[0][2];
-        let v_row = inv[1][1] * py + inv[1][2];
-        let q_row = inv[2][1] * py + inv[2][2];
-
-        let (ix0, ix1) = if fast_picture || fast_surface {
-            interior_span(
-                u_row,
-                inv[0][0],
-                v_row,
-                inv[1][0],
-                q_row,
-                inv[2][0],
-                card.inner_w,
-                card.inner_h,
-                rx0,
-                rx1,
-            )
-        } else {
-            (rx1, rx1)
-        };
-
-        // Left border
-        for x in rx0..ix0 {
-            card_pixel(row, x, y, u_row, v_row, q_row, card, pic_level, icon);
-        }
-
-        // Fast interior span (no SDF, no shadow, no glow, no rim)
-        if ix0 < ix1 {
-            if fast_picture {
-                let level = pic_level.unwrap();
-                render_card_interior(
-                    row,
-                    ix0,
-                    ix1,
-                    u_row,
-                    inv[0][0],
-                    v_row,
-                    inv[1][0],
-                    q_row,
-                    inv[2][0],
-                    card.half_w,
-                    card.half_h,
-                    card.affine,
-                    level,
-                    shade_i,
-                    op_i,
-                );
-            } else {
-                render_surface_interior(
-                    row,
-                    y,
-                    ix0,
-                    ix1,
-                    v_row,
-                    inv[1][0],
-                    q_row,
-                    inv[2][0],
-                    card.half_h,
-                    card.shade,
-                    op_i,
-                );
+    if card.shadow > 0.0 || card.glow > 0.0 {
+        for side in [whole.start..edge.start, edge.end..whole.end] {
+            for part in Gaps::new(side, hidden) {
+                render_around(row, part, y, card, line);
             }
         }
-
-        // Right border
-        for x in ix1..rx1 {
-            card_pixel(row, x, y, u_row, v_row, q_row, card, pic_level, icon);
+    }
+    for side in [edge.start..face.start, face.end..edge.end] {
+        for part in Gaps::new(side, hidden) {
+            render_exact(row, part, y, card, line, level, icon);
         }
     }
+
+    // The face can be made of a few simple layers, unless both the card and the
+    // picture on it are see-through.
+    let mix = if level.is_some() {
+        card.picture_mix
+    } else {
+        0.0
+    };
+    let whole_picture = mix >= 0.999;
+    if mix > 0.001 && !whole_picture && card.opacity < 1.0 {
+        for part in Gaps::new(face.clone(), hidden) {
+            render_exact(row, part, y, card, line, level, icon);
+        }
+        return;
+    }
+    let op = (card.opacity.clamp(0.0, 1.0) * 256.0 + 0.5) as u32;
+    // The icon is part of the surface, so only the pixels with it need more work.
+    let marked = if whole_picture || icon.is_none() {
+        face.end..face.end
+    } else {
+        let margin = 2.0 * card.max_pixel;
+        let size = (card.half_icon.0 + margin, card.half_icon.1 + margin);
+        let marked = line.inside(size, face.clone());
+        if marked.is_empty() {
+            face.end..face.end
+        } else {
+            marked
+        }
+    };
+    for side in [face.start..marked.start, marked.end..face.end] {
+        for part in Gaps::new(side, hidden) {
+            if !whole_picture {
+                render_surface(row, part.clone(), y, card, line, op);
+            }
+            if let Some(level) = level
+                && mix > 0.001
+            {
+                let op = if whole_picture {
+                    op
+                } else {
+                    (mix * 256.0 + 0.5) as u32
+                };
+                render_picture(row, part, card, line, level, op);
+            }
+        }
+    }
+    for part in Gaps::new(marked, hidden) {
+        render_exact(row, part, y, card, line, level, icon);
+    }
+}
+
+/// Draws every pixel with all that can be there.
+#[inline(always)]
+fn render_exact(
+    row: &mut [u32],
+    part: Range<usize>,
+    y: usize,
+    card: &PreparedCard,
+    line: &CardRow,
+    level: Option<&BgrLevel>,
+    icon: Option<&AlphaTexture>,
+) {
+    for x in part {
+        card_pixel(row, x, y, line.u.0, line.v.0, line.q.0, card, level, icon);
+    }
+}
+
+/// Draws the shadow and the halo outside of a card, several pixels at once.
+#[inline(always)]
+fn render_around(
+    row: &mut [u32],
+    part: Range<usize>,
+    y: usize,
+    card: &PreparedCard,
+    line: &CardRow,
+) {
+    let sigma = 1.0 / (20.0 * card.unit * std::f32::consts::SQRT_2);
+    let (half_w, half_h) = (card.half_w, card.half_h);
+    let dark = 0.55 * 0.25 * card.shadow;
+    let per_unit = 1.0 / card.unit;
+    let mut x = part.start;
+    for chunk in row[part].chunks_mut(LANES) {
+        let grain: [f32; LANES] = std::array::from_fn(|i| dither(x + i, y));
+        let mut below = [0u32; LANES];
+        below[..chunk.len()].copy_from_slice(chunk);
+        let mut result = [0u32; LANES];
+        for i in 0..LANES {
+            let px = x as f32 + i as f32 + 0.5;
+            let q = 1.0 / (line.q.0 + line.q.1 * px);
+            let at_x = (line.u.0 + line.u.1 * px) * q;
+            let at_y = (line.v.0 + line.v.1 * px) * q;
+            let shown = (at_x.abs() <= card.quad_w) & (at_y.abs() <= card.quad_h) & (q > 0.0);
+
+            let low = at_y - 14.0 * card.unit;
+            let across = erf_approx((half_w - at_x) * sigma) + erf_approx((half_w + at_x) * sigma);
+            let down = erf_approx((half_h - low) * sigma) + erf_approx((half_h + low) * sigma);
+            let shadow = (dark * across * down + grain[i] * card.shadow).clamp(0.0, 1.0);
+
+            let bx = (at_x.abs() - half_w + card.radius).max(0.0);
+            let by = (at_y.abs() - half_h + card.radius).max(0.0);
+            let edge = (bx * bx + by * by).sqrt() - card.radius;
+            let away = (edge * per_unit - 2.5).max(0.0);
+            let fade = (1.0 - away / 44.0).max(0.0);
+            let halo = 0.42 * card.glow * fade * fade * decay(away.min(44.0) / 13.0);
+
+            let opacity = if shown { card.opacity } else { 0.0 };
+            let alpha = (halo + shadow * (1.0 - halo)) * opacity;
+            let halo = halo * opacity;
+            let keep = (1.0 - alpha) * (1.0 / 255.0);
+            let old = |shift: u32| (below[i] >> shift & 0xFF) as i32 as f32 * keep;
+            let a = byte((alpha + old(24)).clamp(0.0, 1.0));
+            let r = byte((GREEN[0] * halo + old(16)).clamp(0.0, 1.0)).min(a);
+            let g = byte((GREEN[1] * halo + old(8)).clamp(0.0, 1.0)).min(a);
+            let b = byte((GREEN[2] * halo + old(0)).clamp(0.0, 1.0)).min(a);
+            result[i] = a << 24 | r << 16 | g << 8 | b;
+        }
+        chunk.copy_from_slice(&result[..chunk.len()]);
+        x += LANES;
+    }
+}
+
+/// Close to `exp(-x)` for `x` from 0 to 4, without a call that the compiler
+/// cannot do for several numbers at once.
+#[inline(always)]
+fn decay(x: f32) -> f32 {
+    let mut result = 1.0 - x * (1.0 / 256.0);
+    for _ in 0..8 {
+        result *= result;
+    }
+    result
 }
 
 /// Finds the horizontal pixel span `[rx0, rx1)` where a convex projected quad
 /// intersects scanline `py`.
-#[inline]
+#[inline(always)]
 fn scanline_quad_span(
     corners: &[(f32, f32); 4],
     py: f32,
@@ -1024,7 +1278,7 @@ fn scanline_quad_span(
 
 /// Solves `|u(sx)| <= inner_w * q(sx)`, `|v(sx)| <= inner_h * q(sx)`, and `q(sx) > 0`
 /// for `sx = x + 0.5` along a scanline, returning the strictly-interior pixel range `[ix0, ix1)`.
-#[inline]
+#[inline(always)]
 #[allow(clippy::too_many_arguments)]
 fn interior_span(
     u0: f32,
@@ -1075,127 +1329,96 @@ fn interior_span(
     (ix0, ix1)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn render_card_interior(
+/// Draws the picture of a window on the face of its card.
+#[inline(always)]
+fn render_picture(
     row: &mut [u32],
-    ix0: usize,
-    ix1: usize,
-    u_row: f32,
-    du_dx: f32,
-    v_row: f32,
-    dv_dx: f32,
-    q_row: f32,
-    dq_dx: f32,
-    half_w: f32,
-    half_h: f32,
-    affine: bool,
+    part: Range<usize>,
+    card: &PreparedCard,
+    line: &CardRow,
     level: &BgrLevel,
-    shade_i: u32,
-    op_i: u32,
+    op: u32,
 ) {
-    let inv_2hw = 0.5 / half_w;
-    let inv_2hh = 0.5 / half_h;
-    let w_f = level.width as f32;
-    let h_f = level.height as f32;
-    let max_tx = (level.width - 1) as f32;
-    let max_ty = (level.height - 1) as f32;
-    let w = level.width as usize;
-    let h = level.height as usize;
+    let (w, h) = (level.width as usize, level.height as usize);
+    let (to_x, to_y) = (0.5 / card.half_w * w as f32, 0.5 / card.half_h * h as f32);
+    // Stops a hair before the last pixel, so there is always a next one to mix with.
+    let fixed = |value: f32, length: usize| {
+        ((value * 65536.0) as i32).clamp(0, ((length as i32 - 1) << 16) - 1)
+    };
+    let texel = |x: usize| {
+        let px = x as f32 + 0.5;
+        let q = 1.0 / (line.q.0 + line.q.1 * px);
+        let tx = (line.u.0 + line.u.1 * px) * q * to_x + w as f32 * 0.5 - 0.5;
+        let ty = (line.v.0 + line.v.1 * px) * q * to_y + h as f32 * 0.5 - 0.5;
+        (fixed(tx, w), fixed(ty, h))
+    };
+    let shade = (card.shade.clamp(0.0, 1.0) * 256.0 + 0.5) as u32;
+    let keep = 256 - shade;
+    let shade_rb = (BACKDROP_R << 16 | BACKDROP_B) * shade + 0x0080_0080;
+    let shade_g = (BACKDROP_G << 8) * shade + 0x0000_8000;
+    const RB: u32 = 0x00FF_00FF;
+    const G: u32 = 0x0000_FF00;
+    // Mixes the channels in `mask`. Half a step makes the result round.
+    let mix = |a: u32, b: u32, share: u32, mask: u32| {
+        let half = mask & 0x0080_0080 | (mask & 0x0000_0100) << 7;
+        ((a & mask) * (256 - share) + (b & mask) * share + half) >> 8 & mask
+    };
 
-    let mut x = ix0;
-    while x < ix1 {
-        let end = if affine { ix1 } else { (x + SPAN).min(ix1) };
-        let px0 = x as f32 + 0.5;
-        let inv_q0 = 1.0 / (q_row + dq_dx * px0);
-        let at_u0 = (u_row + du_dx * px0) * inv_q0;
-        let at_v0 = (v_row + dv_dx * px0) * inv_q0;
-        let mut tx = (at_u0 * inv_2hw + 0.5) * w_f - 0.5;
-        let mut ty = (at_v0 * inv_2hh + 0.5) * h_f - 0.5;
-
-        let (step_tx, step_ty) = if end - x > 1 {
-            let px1 = (end - 1) as f32 + 0.5;
-            let inv_q1 = 1.0 / (q_row + dq_dx * px1);
-            let at_u1 = (u_row + du_dx * px1) * inv_q1;
-            let at_v1 = (v_row + dv_dx * px1) * inv_q1;
-            let tx1 = (at_u1 * inv_2hw + 0.5) * w_f - 0.5;
-            let ty1 = (at_v1 * inv_2hh + 0.5) * h_f - 0.5;
-            let inv_n = 1.0 / (end - 1 - x) as f32;
-            ((tx1 - tx) * inv_n, (ty1 - ty) * inv_n)
-        } else {
-            (0.0, 0.0)
-        };
-
-        for dst in &mut row[x..end] {
-            let ctx = tx.clamp(0.0, max_tx);
-            let cty = ty.clamp(0.0, max_ty);
-            let x0 = ctx as usize;
-            let y0 = cty as usize;
-            let x1 = (x0 + 1).min(w - 1);
-            let y1 = (y0 + 1).min(h - 1);
-            let fx = ((ctx - x0 as f32) * 256.0 + 0.5) as u32;
-            let fy = ((cty - y0 as f32) * 256.0 + 0.5) as u32;
-            let ifx = 256 - fx;
-            let ify = 256 - fy;
-
-            let r0 = y0 * w;
-            let r1 = y1 * w;
-            let p00 = level.pixel_u32(r0 + x0);
-            let p10 = level.pixel_u32(r0 + x1);
-            let p01 = level.pixel_u32(r1 + x0);
-            let p11 = level.pixel_u32(r1 + x1);
-
-            let rb0 = ((p00 & 0x00FF_00FF) * ifx + (p10 & 0x00FF_00FF) * fx + 0x0080_0080) >> 8
-                & 0x00FF_00FF;
-            let rb1 = ((p01 & 0x00FF_00FF) * ifx + (p11 & 0x00FF_00FF) * fx + 0x0080_0080) >> 8
-                & 0x00FF_00FF;
-            let mut rb = (rb0 * ify + rb1 * fy + 0x0080_0080) >> 8 & 0x00FF_00FF;
-
-            let g0 = ((p00 & 0x0000_FF00) * ifx + (p10 & 0x0000_FF00) * fx + 0x0000_8000) >> 8
-                & 0x0000_FF00;
-            let g1 = ((p01 & 0x0000_FF00) * ifx + (p11 & 0x0000_FF00) * fx + 0x0000_8000) >> 8
-                & 0x0000_FF00;
-            let mut g = (g0 * ify + g1 * fy + 0x0000_8000) >> 8 & 0x0000_FF00;
-
-            if shade_i > 0 {
-                let keep = 256 - shade_i;
-                let bg_rb = (BACKDROP_R << 16) | BACKDROP_B;
-                rb = (rb * keep + bg_rb * shade_i + 0x0080_0080) >> 8 & 0x00FF_00FF;
-                g = (g * keep + (BACKDROP_G << 8) * shade_i + 0x0000_8000) >> 8 & 0x0000_FF00;
-            }
-
-            if op_i >= 256 {
-                *dst = 0xFF00_0000 | rb | g;
+    let mut start = part.start;
+    while start < part.end {
+        // Between a few exact points the picture is close to a straight line.
+        let end = (start + SPAN).min(part.end);
+        let (mut tx, mut ty) = texel(start);
+        let steps = (end - start - 1).max(1) as i32;
+        let (last_x, last_y) = texel(end - 1);
+        let (step_x, step_y) = ((last_x - tx) / steps, (last_y - ty) / steps);
+        for dst in &mut row[start..end] {
+            let (fx, fy) = (
+                ((tx & 0xFFFF) as u32 + 128) >> 8,
+                ((ty & 0xFFFF) as u32 + 128) >> 8,
+            );
+            let at = (ty >> 16) as usize * w + (tx >> 16) as usize;
+            let (p00, p10) = (level.pixel_u32(at), level.pixel_u32(at + 1));
+            let (p01, p11) = (level.pixel_u32(at + w), level.pixel_u32(at + w + 1));
+            let rb = mix(mix(p00, p10, fx, RB), mix(p01, p11, fx, RB), fy, RB);
+            let g = mix(mix(p00, p10, fx, G), mix(p01, p11, fx, G), fy, G);
+            let rb = (rb * keep + shade_rb) >> 8 & RB;
+            let g = (g * keep + shade_g) >> 8 & G;
+            *dst = if op >= 256 {
+                0xFF00_0000 | rb | g
             } else {
-                let d = *dst;
-                let inv_a = 256 - op_i;
-                let out_rb =
-                    (rb * op_i + (d & 0x00FF_00FF) * inv_a + 0x0080_0080) >> 8 & 0x00FF_00FF;
-                let out_g = (g * op_i + (d & 0x0000_FF00) * inv_a + 0x0000_8000) >> 8 & 0x0000_FF00;
-                let out_a = ((255 * op_i + (d >> 24) * inv_a + 128) >> 8).min(255);
-                *dst = (out_a << 24) | out_rb | out_g;
-            }
-
-            tx += step_tx;
-            ty += step_ty;
+                blend_face(rb, g, op, *dst)
+            };
+            tx += step_x;
+            ty += step_y;
         }
-        x = end;
+        start = end;
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn render_surface_interior(
+/// Puts a solid colour with an opacity from 0 to 256 over a pixel.
+#[inline(always)]
+fn blend_face(rb: u32, g: u32, op: u32, below: u32) -> u32 {
+    let rest = 256 - op;
+    let rb = (rb * op + (below & 0x00FF_00FF) * rest + 0x0080_0080) >> 8 & 0x00FF_00FF;
+    let g = (g * op + (below & 0x0000_FF00) * rest + 0x0000_8000) >> 8 & 0x0000_FF00;
+    let a = ((255 * op + (below >> 24) * rest + 128) >> 8).min(255);
+    a << 24 | rb | g
+}
+
+/// Draws the surface that a card has where it has no picture.
+#[inline(always)]
+fn render_surface(
     row: &mut [u32],
+    part: Range<usize>,
     y: usize,
-    ix0: usize,
-    ix1: usize,
-    v_row: f32,
-    dv_dx: f32,
-    q_row: f32,
-    dq_dx: f32,
-    half_h: f32,
-    shade: f32,
+    card: &PreparedCard,
+    line: &CardRow,
     op_i: u32,
 ) {
+    let (ix0, ix1) = (part.start, part.end);
+    let ((v_row, dv_dx), (q_row, dq_dx)) = (line.v, line.q);
+    let (half_h, shade) = (card.half_h, card.shade);
     let inv_2hh = 0.5 / half_h;
     let keep = 1.0 - shade;
     let top_r = (SURFACE_TOP[0] * keep + BACKDROP[0] * shade) * 255.0;
@@ -1231,16 +1454,7 @@ fn render_surface_interior(
             if op_i >= 256 {
                 *dst = 0xFF00_0000 | (r << 16) | (g << 8) | b;
             } else {
-                let d = *dst;
-                let inv_a = 256 - op_i;
-                let rb = (r << 16) | b;
-                let g8 = g << 8;
-                let out_rb =
-                    (rb * op_i + (d & 0x00FF_00FF) * inv_a + 0x0080_0080) >> 8 & 0x00FF_00FF;
-                let out_g =
-                    (g8 * op_i + (d & 0x0000_FF00) * inv_a + 0x0000_8000) >> 8 & 0x0000_FF00;
-                let out_a = ((255 * op_i + (d >> 24) * inv_a + 128) >> 8).min(255);
-                *dst = (out_a << 24) | out_rb | out_g;
+                *dst = blend_face(r << 16 | b, g << 8, op_i, *dst);
             }
             h += step_h;
         }
@@ -1248,7 +1462,7 @@ fn render_surface_interior(
     }
 }
 
-#[inline]
+#[inline(always)]
 #[allow(clippy::too_many_arguments)]
 fn card_pixel(
     row: &mut [u32],
@@ -1474,20 +1688,11 @@ fn card_pixel(
     }
 }
 
-fn render_title(
-    pixels: &mut [u32],
-    width: usize,
-    sy0: usize,
-    sy1: usize,
-    title: &PreparedTitle,
-    tex: &AlphaTexture,
-) {
-    let y0 = title.y0.max(sy0);
-    let y1 = title.y1.min(sy1);
+#[inline(always)]
+fn render_title(row: &mut [u32], y: usize, title: &PreparedTitle, tex: &AlphaTexture) {
     let op = title.opacity;
-    for y in y0..y1 {
+    {
         let v = (y as f32 + 0.5 - title.cy) * title.inv_h + 0.5;
-        let row = &mut pixels[(y - sy0) * width..];
         for (x, dst) in row.iter_mut().enumerate().take(title.x1).skip(title.x0) {
             let u = (x as f32 + 0.5 - title.cx) * title.inv_w + 0.5;
             let c = tex.sample_rgba(u, v);
@@ -1540,8 +1745,7 @@ fn erf_approx(x: f32) -> f32 {
     let a = x.abs();
     let r = 1.0 + (0.278393 + (0.230389 + 0.078108 * a * a) * a) * a;
     let r2 = r * r;
-    let y = 1.0 - 1.0 / (r2 * r2);
-    if x < 0.0 { -y } else { y }
+    (1.0 - 1.0 / (r2 * r2)).copysign(x)
 }
 
 #[inline(always)]
@@ -1606,189 +1810,4 @@ fn icon_size(icon: (f32, f32), card: (f32, f32)) -> (f32, f32) {
     let room = card.0.min(card.1) / icon.0.max(icon.1);
     let factor = (0.25 * room).clamp(1.0, 2.0).min(0.6 * room);
     (icon.0 * factor, icon.1 * factor)
-}
-
-/// Lightweight persistent thread pool for parallel band rendering.
-struct Pool {
-    state: Arc<PoolState>,
-    threads: Vec<JoinHandle<()>>,
-    total_workers: usize,
-}
-
-struct PoolState {
-    lock: Mutex<Job>,
-    wake: Condvar,
-    done: Condvar,
-    remaining: AtomicUsize,
-}
-
-#[derive(Clone, Copy)]
-struct Job {
-    generation: u64,
-    quit: bool,
-    frame: usize,
-    windows: usize,
-    windows_len: usize,
-    band: usize,
-    band_len: usize,
-    width: usize,
-    band_y0: u32,
-    rows: u32,
-    total_workers: usize,
-}
-
-impl Pool {
-    fn new() -> Self {
-        let total = thread::available_parallelism()
-            .map_or(4, |n| n.get())
-            .clamp(1, 12);
-        let helpers = total.saturating_sub(1);
-        let state = Arc::new(PoolState {
-            lock: Mutex::new(Job {
-                generation: 0,
-                quit: false,
-                frame: 0,
-                windows: 0,
-                windows_len: 0,
-                band: 0,
-                band_len: 0,
-                width: 0,
-                band_y0: 0,
-                rows: 0,
-                total_workers: total,
-            }),
-            wake: Condvar::new(),
-            done: Condvar::new(),
-            remaining: AtomicUsize::new(0),
-        });
-        let mut threads = Vec::with_capacity(helpers);
-        for id in 1..=helpers {
-            let state = state.clone();
-            if let Ok(handle) = thread::Builder::new()
-                .stack_size(128 * 1024)
-                .spawn(move || worker_loop(id, state))
-            {
-                threads.push(handle);
-            }
-        }
-        let total_workers = threads.len() + 1;
-        Self {
-            state,
-            threads,
-            total_workers,
-        }
-    }
-
-    fn render_band(
-        &self,
-        frame: &PreparedFrame,
-        windows: &[Textures],
-        band: &mut [u32],
-        width: usize,
-        band_y0: u32,
-        rows: u32,
-    ) {
-        let helpers = self.threads.len();
-        if helpers == 0 {
-            render_slice(frame, windows, band, width, band_y0, band_y0, rows);
-            return;
-        }
-        let total = self.total_workers;
-        self.state.remaining.store(helpers, Ordering::Release);
-        {
-            let mut job = self.state.lock.lock().unwrap();
-            job.generation = job.generation.wrapping_add(1);
-            job.frame = (&raw const *frame) as usize;
-            job.windows = windows.as_ptr() as usize;
-            job.windows_len = windows.len();
-            job.band = band.as_mut_ptr() as usize;
-            job.band_len = band.len();
-            job.width = width;
-            job.band_y0 = band_y0;
-            job.rows = rows;
-            job.total_workers = total;
-            self.state.wake.notify_all();
-        }
-
-        // Main thread handles slice 0 while helpers handle slices 1..total.
-        // Use a disjoint sub-slice so main and helper slices never overlap.
-        let (sy0, srows) = slice_range(0, total, band_y0, rows);
-        if srows > 0 {
-            let main_slice = unsafe {
-                std::slice::from_raw_parts_mut(band.as_mut_ptr(), srows as usize * width)
-            };
-            render_slice(frame, windows, main_slice, width, sy0, sy0, srows);
-        }
-
-        // Spin briefly before parking to avoid OS futex latency between bands.
-        for _ in 0..256 {
-            if self.state.remaining.load(Ordering::Acquire) == 0 {
-                return;
-            }
-            std::hint::spin_loop();
-        }
-        if self.state.remaining.load(Ordering::Acquire) > 0 {
-            let mut guard = self.state.lock.lock().unwrap();
-            while self.state.remaining.load(Ordering::Acquire) > 0 {
-                guard = self.state.done.wait(guard).unwrap();
-            }
-        }
-    }
-}
-
-impl Drop for Pool {
-    fn drop(&mut self) {
-        {
-            let mut job = self.state.lock.lock().unwrap();
-            job.quit = true;
-            self.state.wake.notify_all();
-        }
-        for handle in self.threads.drain(..) {
-            let _ = handle.join();
-        }
-    }
-}
-
-fn slice_range(id: usize, total: usize, band_y0: u32, rows: u32) -> (u32, u32) {
-    let start = (rows as usize * id / total) as u32;
-    let end = (rows as usize * (id + 1) / total) as u32;
-    (band_y0 + start, end - start)
-}
-
-fn worker_loop(id: usize, state: Arc<PoolState>) {
-    let mut seen = 0u64;
-    loop {
-        let job = {
-            let mut guard = state.lock.lock().unwrap();
-            while !guard.quit && guard.generation == seen {
-                guard = state.wake.wait(guard).unwrap();
-            }
-            if guard.quit {
-                return;
-            }
-            seen = guard.generation;
-            *guard
-        };
-
-        let (sy0, srows) = slice_range(id, job.total_workers, job.band_y0, job.rows);
-        if srows > 0 {
-            // Safety: `render_band` blocks until all workers finish before returning,
-            // and each worker writes strictly to its disjoint row sub-slice `[sy0..sy0+srows)`.
-            unsafe {
-                let frame = &*(job.frame as *const PreparedFrame);
-                let windows =
-                    std::slice::from_raw_parts(job.windows as *const Textures, job.windows_len);
-                let start = (sy0 - job.band_y0) as usize * job.width;
-                let len = srows as usize * job.width;
-                let band_slice =
-                    std::slice::from_raw_parts_mut((job.band as *mut u32).add(start), len);
-                render_slice(frame, windows, band_slice, job.width, sy0, sy0, srows);
-            }
-        }
-
-        if state.remaining.fetch_sub(1, Ordering::AcqRel) == 1 {
-            let _guard = state.lock.lock().unwrap();
-            state.done.notify_one();
-        }
-    }
 }

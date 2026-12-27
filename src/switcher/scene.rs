@@ -166,6 +166,26 @@ pub struct Scene {
     ripples: Vec<f32>,
 }
 
+/// The length that most others are parts of.
+fn unit(overlay: (f32, f32)) -> f32 {
+    overlay.1.min(overlay.0 * 0.625)
+}
+
+/// The middle of the deck. It lies between two pixels, so a card with an even
+/// height covers whole ones and its picture stays sharp.
+fn deck_y(overlay: (f32, f32)) -> f32 {
+    (overlay.1 * DECK_Y).round()
+}
+
+/// The size of a card in the middle of the deck. Both sides are even.
+pub fn card_size(overlay: (f32, f32), aspect: f32) -> (f32, f32) {
+    let aspect = aspect.clamp(0.6, 2.2);
+    let tallest = (overlay.1 * CARD_HEIGHT).min(unit(overlay) * 0.5);
+    let width = (tallest * aspect).min(overlay.0 * CARD_WIDTH);
+    let even = |length: f32| (length / 2.0).round().max(1.0) * 2.0;
+    (even(width), even(width / aspect))
+}
+
 impl Scene {
     /// `size` is the overlay in physical pixels, and `scale` is 1 at 96 DPI. The
     /// first card is the window in front if `from_front` is true. If `animate` is
@@ -177,13 +197,10 @@ impl Scene {
         from_front: bool,
         animate: bool,
     ) -> Self {
-        let unit = size.1.min(size.0 * 0.625);
-        let tallest = (size.1 * CARD_HEIGHT).min(unit * 0.5);
+        let unit = unit(size);
         let count = cards.len();
         let front = cards.first().and_then(|card| card.place);
         let slots = cards.into_iter().enumerate().map(|(index, card)| {
-            let aspect = card.aspect.clamp(0.6, 2.2);
-            let width = (tallest * aspect).min(size.0 * CARD_WIDTH);
             let number = if index > count / 2 {
                 index as i64 - count as i64
             } else {
@@ -191,7 +208,7 @@ impl Scene {
             };
             Slot {
                 place: card.place,
-                size: (width, width / aspect),
+                size: card_size(size, card.aspect),
                 number,
                 reveal: 1.0,
                 rank: number.unsigned_abs() as f32,
@@ -203,7 +220,7 @@ impl Scene {
             size,
             scale,
             unit,
-            eye: (size.0 / 2.0, size.1 * DECK_Y - unit * EYE),
+            eye: (size.0 / 2.0, deck_y(size) - unit * EYE),
             slots: slots.collect(),
             front: front.filter(|_| from_front),
             animate,
@@ -627,8 +644,7 @@ impl Scene {
     fn titles(&self, there: f32) -> Vec<TitleView> {
         let mut titles = Vec::with_capacity(2);
         let low = self.position.floor();
-        let y =
-            self.size.1 * DECK_Y + self.middle(|slot| slot.size.1) / 2.0 + self.unit * TITLE_GAP;
+        let y = deck_y(self.size) + self.middle(|slot| slot.size.1) / 2.0 + self.unit * TITLE_GAP;
         for number in [low, low + 1.0] {
             let offset = (number - self.position) as f32;
             let opacity = fall(offset.abs(), 0.1, 0.6) * there;

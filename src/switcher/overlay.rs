@@ -14,11 +14,11 @@ use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{Result, w};
 
-use super::loader::{self, Loaded};
-use super::render::Renderer;
-use super::scene::{Card, Scene};
+use super::Place;
+use super::loader::{Loaded, Loader, picture_size};
+use super::render::{Renderer, Texture};
+use super::scene::{Card, Scene, card_size};
 use super::windows::{self as open, Window};
-use super::{Picture, Place};
 use crate::theme;
 
 /// Wakes the thread after a command or a picture was sent.
@@ -215,20 +215,29 @@ impl Monitor {
             aspect: if is_empty { 1.6 } else { w as f32 / h as f32 },
         }
     }
+
+    /// The size of the sharpest picture that the card of a window can show.
+    fn picture_size(&self, window: &Window) -> (u32, u32) {
+        let (w, h) = self.size();
+        picture_size(card_size((w as f32, h as f32), self.card(window).aspect))
+    }
 }
 
 /// The picture of the window in front, taken when a finger landed.
 struct Early {
     window: isize,
     taken: Instant,
-    picture: Receiver<Option<Picture>>,
+    picture: Receiver<Option<Texture>>,
 }
 
 impl Early {
     fn take(front: &Window, limit: (u32, u32)) -> Self {
         let (sender, picture) = mpsc::channel();
         let window = front.clone();
-        thread::spawn(move || sender.send(open::picture(&window, limit)));
+        thread::spawn(move || {
+            let make = |w, h, pixels: &[u32]| Texture::new((w, h), pixels, 0);
+            sender.send(open::picture(&window, limit, make).flatten())
+        });
         Self {
             window: front.handle,
             taken: Instant::now(),
@@ -244,7 +253,7 @@ struct Deck {
     from_front: bool,
     scene: Scene,
     scale: f32,
-    loaded: Receiver<Loaded>,
+    loader: Loader,
     /// The time of the last frame, or `None` if the deck stood still.
     last: Option<Instant>,
     /// Whether the finger is gone.
@@ -360,8 +369,17 @@ impl Overlay {
                 }
             }
             Command::Add(cards) => {
-                if let Some(deck) = self.open_deck() {
+                let open = self.deck.as_mut().filter(|deck| !deck.closing);
+                if let Some(deck) = open {
                     let changed = deck.scene.drag(cards);
+                    if changed {
+                        let details = deck.loader.choose(deck.scene.chosen(), cards > 0.0);
+                        if let Some(renderer) = &mut self.renderer {
+                            for (index, detail) in details.into_iter().enumerate() {
+                                renderer.reduce_picture(index, detail);
+                            }
+                        }
+                    }
                     // Without animations the deck has already jumped and does not
                     // move, so this frame has to be asked for.
                     if changed && !deck.scene.is_moving() {
@@ -422,10 +440,9 @@ impl Overlay {
         let (windows, front) = self.find_windows();
         let front = front.map(|i| &windows[i]);
         if let Ok(monitor) = Monitor::find(self.fixed, front) {
-            let limit = loader::picture_limit(monitor.size(), windows.len(), true);
             self.early = front
                 .filter(|front| !front.minimized)
-                .map(|front| Early::take(front, limit));
+                .map(|front| Early::take(front, monitor.picture_size(front)));
         }
         self.free_later();
     }
@@ -484,12 +501,11 @@ impl Overlay {
         // picture before anything appears.
         let mut has_first = false;
         if from_front && !windows[0].minimized {
-            let front_limit = loader::picture_limit(size, windows.len(), true);
             let early = early
                 .filter(|early| early.window == windows[0].handle && early.taken.elapsed() < FRESH)
-                .unwrap_or_else(|| Early::take(&windows[0], front_limit));
+                .unwrap_or_else(|| Early::take(&windows[0], monitor.picture_size(&windows[0])));
             if let Ok(Some(picture)) = early.picture.recv_timeout(PATIENCE) {
-                renderer.set_picture(0, &picture)?;
+                renderer.set_picture(0, picture);
                 scene.picture_arrived(0);
                 has_first = true;
             }
@@ -507,10 +523,12 @@ impl Overlay {
                 SWP_NOACTIVATE,
             )?;
         }
-        let loaded = loader::start(
+        let sizes = windows.iter().map(|w| monitor.picture_size(w)).collect();
+        let loader = Loader::start(
             &windows,
+            sizes,
             has_first,
-            size,
+            size.0,
             monitor.scale,
             self.window.0 as isize,
         );
@@ -519,7 +537,7 @@ impl Overlay {
             from_front,
             scene,
             scale: monitor.scale,
-            loaded,
+            loader,
             last: Some(Instant::now()),
             closing: false,
             report: Report {
@@ -532,30 +550,28 @@ impl Overlay {
         Ok(())
     }
 
-    /// Gives the renderer what the worker threads sent. A picture is large, so
-    /// each frame takes only one.
+    /// Gives the renderer what the worker threads sent.
     fn take_loaded(&mut self) {
         let (Some(deck), Some(renderer)) = (&mut self.deck, &mut self.renderer) else {
             return;
         };
-        while let Ok(loaded) = deck.loaded.try_recv() {
-            let result = match &loaded {
-                Loaded::Picture(index, picture) => renderer.set_picture(*index, picture),
-                Loaded::Icon(index, icon) => renderer.set_icon(*index, icon),
-                Loaded::Title(index, title) => renderer.set_title(*index, title),
+        while let Ok(loaded) = deck.loader.loaded.try_recv() {
+            let result = match loaded {
+                Loaded::Picture(index, picture) => {
+                    renderer.set_picture(index, picture);
+                    renderer.reduce_picture(index, deck.loader.wanted(index));
+                    deck.scene.picture_arrived(index);
+                    Ok(())
+                }
+                Loaded::Icon(index, icon) => renderer.set_icon(index, &icon),
+                Loaded::Title(index, title) => renderer.set_title(index, &title),
             };
             if let Err(e) = result {
                 eprintln!("A window has no picture in the switcher: {e}");
                 continue;
             }
-            // Icons and titles do not move, so this frame has to be asked for.
+            // What arrives does not move, so this frame has to be asked for.
             deck.last.get_or_insert_with(Instant::now);
-            if let Loaded::Picture(index, _) = loaded {
-                deck.scene.picture_arrived(index);
-                // The rest waits for the next frame.
-                wake(self.window.0 as isize);
-                break;
-            }
         }
     }
 
