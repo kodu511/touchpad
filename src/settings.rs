@@ -25,8 +25,9 @@ use windows::core::{HSTRING, PCWSTR, PWSTR, Result, w};
 use crate::canvas::Canvas;
 use crate::config::{Action, App, Config, ConfigFile, EdgeChange, without_numbers};
 use crate::shortcut::Shortcut;
+use crate::splash::Splash;
 use crate::touchpad::{self, Input, Touchpad};
-use crate::{fonts, foreground, theme, tray};
+use crate::{fonts, foreground, logo, theme, tray};
 use view::{HEIGHT, Id, MARGIN, View, WIDTH, display_name, small_icon};
 
 /// Starts this window instead of the app.
@@ -57,7 +58,8 @@ fn with_state<T>(run: impl FnOnce(&mut State) -> T) -> Option<T> {
     STATE.with(|state| state.try_borrow_mut().ok()?.as_mut().map(run))
 }
 
-pub fn run() -> Result<()> {
+/// Closes `splash` once the window is open, and opens on the same screen.
+pub fn run(mut splash: Option<Splash>) -> Result<()> {
     if let Ok(open) = unsafe { FindWindowW(CLASS, None) } {
         unsafe {
             let _ = ShowWindow(open, SW_RESTORE);
@@ -66,7 +68,7 @@ pub fn run() -> Result<()> {
         return Ok(());
     }
     let mut file = ConfigFile::open()?;
-    let Some(config) = load(&mut file)? else {
+    let Some(config) = load(&mut file, &mut splash)? else {
         return Ok(());
     };
     fonts::add();
@@ -83,7 +85,10 @@ pub fn run() -> Result<()> {
         last_frame: None,
     }));
 
-    let window = create_window(light)?;
+    let corner = splash.as_ref().map(Splash::corner).unwrap_or_default();
+    let window = create_window(corner)?;
+    // Only now, because Windows would bring another program to the front.
+    drop(splash);
     // Without touch input the window still works, but no edge lights up.
     if let Err(e) = touchpad::register(window) {
         eprintln!("Touches cannot be shown: {e}");
@@ -100,7 +105,7 @@ pub fn run() -> Result<()> {
 }
 
 /// Returns `None` if the user wants to repair a broken file by hand.
-fn load(file: &mut ConfigFile) -> Result<Option<Config>> {
+fn load(file: &mut ConfigFile, splash: &mut Option<Splash>) -> Result<Option<Config>> {
     let mistake = match file.read_if_changed() {
         Some(Ok(config)) => return Ok(Some(config)),
         Some(Err(mistake)) => mistake,
@@ -110,12 +115,14 @@ fn load(file: &mut ConfigFile) -> Result<Option<Config>> {
         "The settings file has a mistake.\n\n{mistake}\n\nStart over with the default settings? \
          The old file is kept as config.old.toml. Choose No to correct the file in Notepad."
     );
+    // It would cover the message.
+    drop(splash.take());
     let answer = unsafe {
         MessageBoxW(
             None,
             &HSTRING::from(text),
             w!("touchpad"),
-            MB_YESNO | MB_ICONWARNING,
+            MB_YESNO | MB_ICONWARNING | MB_SETFOREGROUND | MB_TOPMOST,
         )
     };
     if answer == IDYES {
@@ -127,13 +134,14 @@ fn load(file: &mut ConfigFile) -> Result<Option<Config>> {
     Ok(None)
 }
 
-fn create_window(light: bool) -> Result<HWND> {
+/// The window goes to the middle of the screen that has `corner`.
+fn create_window(corner: POINT) -> Result<HWND> {
     unsafe {
         let class = WNDCLASSW {
             lpfnWndProc: Some(on_message),
             lpszClassName: CLASS,
             hCursor: LoadCursorW(None, IDC_ARROW)?,
-            hIcon: tray::draw_icon(32, light, false).icon(),
+            hIcon: logo::icon(32, false).icon(),
             ..Default::default()
         };
         RegisterClassW(&class);
@@ -142,8 +150,8 @@ fn create_window(light: bool) -> Result<HWND> {
             CLASS,
             w!("touchpad settings"),
             STYLE,
-            CW_USEDEFAULT,
-            CW_USEDEFAULT,
+            corner.x,
+            corner.y,
             0,
             0,
             None,

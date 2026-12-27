@@ -16,10 +16,12 @@ mod foreground;
 mod gesture;
 mod keys;
 mod level;
+mod logo;
 mod media;
 mod record;
 mod settings;
 mod shortcut;
+mod splash;
 mod startup;
 mod switcher;
 mod tap;
@@ -56,16 +58,25 @@ fn main() {
         return;
     }
     if std::env::args().nth(1).as_deref() == Some(settings::ARGUMENT) {
-        if let Err(e) = settings::run() {
+        if let Err(e) = settings::run(None) {
             tell(&format!("The settings window could not open: {e}"));
         }
         return;
     }
+    if std::env::args().nth(1).as_deref() == Some(splash::ARGUMENT) {
+        open(&std::env::args().skip(2).collect::<Vec<_>>());
+        return;
+    }
     let Some(running) = claim() else {
-        tell(
-            "touchpad is already running. Look for its icon in the taskbar corner. \
-             To make a recording, choose Quit there first.",
-        );
+        match std::env::args().nth(1).as_deref() {
+            Some(record::ARGUMENT) => tell(
+                "touchpad is already running. To make a recording, choose Quit in the menu of \
+                 its icon in the taskbar corner first.",
+            ),
+            Some(startup::ARGUMENT) => {}
+            // The user looks for the app, so its window opens.
+            _ => open(&[]),
+        }
         return;
     };
     if std::env::args().nth(1).as_deref() == Some(record::ARGUMENT) {
@@ -74,7 +85,8 @@ fn main() {
         }
         return;
     }
-    match app::run() {
+    let signed_in = std::env::args().nth(1).as_deref() == Some(startup::ARGUMENT);
+    match app::run(!signed_in) {
         Ok(app::End::Quit) => {}
         Ok(app::End::Restart) => {
             // The new copy refuses to start while this one holds the name.
@@ -84,6 +96,13 @@ fn main() {
             }
         }
         Err(e) => tell(&e.message()),
+    }
+}
+
+/// Plays the start animation and shows the settings window until it closes.
+fn open(options: &[String]) {
+    if let Err(e) = splash::run(options) {
+        tell(&format!("The settings window could not open: {e}"));
     }
 }
 

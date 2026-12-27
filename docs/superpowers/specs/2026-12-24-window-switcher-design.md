@@ -16,7 +16,7 @@ Sliding along an edge can press Ctrl+Tab, but it cannot switch windows. Alt+Tab 
 ## Not part of this
 
 - Closing or moving windows, and windows on other virtual desktops.
-- Live video in the cards. Each card is one picture, taken when the slide starts.
+- Live video in the cards. Each card is one picture, taken when the slide starts, and again when the card gets close enough to need a sharper one.
 - A tap that opens the switcher.
 
 ## What must not happen
@@ -58,16 +58,16 @@ A card without a picture shows the icon of the program on a dark surface. That h
 | --- | --- |
 | `switcher.rs` | The overlay's thread, its window and its commands. Also `touchpad switcher-demo`, which plays a slide without a finger and prints the frame times. |
 | `switcher/scene.rs` | All motion and layout. It makes no Windows calls. Time and finger movement go in, and the places of cards, dots and titles come out. |
-| `switcher/render.rs` | Direct3D 11 and DirectComposition. Shaders draw the round corners, shadows and dots, so there are no jagged edges and the cards keep their mip levels when small. |
+| `switcher/render.rs` | Draws on the CPU with several threads. Each takes strips of rows, draws them and copies them to the window. Cards keep smaller copies of their picture for when they are small. |
 | `switcher/windows.rs` | The list of windows, their icons and pictures, and bringing one to the front. |
 
-The GPU parts are made when a finger lands on an edge that has this action, and freed after 5 seconds without use, because they take more than 100 MB. Without the action, the app never loads them.
+The drawing threads and buffers are made when a finger lands on an edge that has this action, and freed after a time without use. Without the action, the app never makes them.
 
-Pictures come from worker threads, nearest card first. They are kept in memory only while the deck is open. The picture of the window in front is taken when the finger lands. If no slide follows, it is freed with the GPU parts.
+Pictures come from worker threads, nearest card first. The chosen card gets a picture with as many pixels as it covers, and the others get less detail, so all pictures stay under 2.4 million pixels. When the choice moves, the new card gets a sharper picture and the far ones give theirs up. Pictures are kept in memory only while the deck is open. The picture of the window in front is taken when the finger lands. If no slide follows, it is freed with the drawing buffers.
 
 ## Approaches
 
-**Drawing.** The level bar is painted on the CPU and copied to a layered window. At 2560 by 1600 that takes longer than one frame. Live thumbnails from the desktop window manager cost nothing to draw, but cannot turn, have round corners or fade into an icon. We chose our own GPU drawing with one picture per window.
+**Drawing.** The level bar is painted on the CPU and copied to a layered window. At 2560 by 1600 that takes longer than one frame. Live thumbnails from the desktop window manager cost nothing to draw, but cannot turn, have round corners or fade into an icon. Drawing on the GPU is fast but takes more than 100 MB. We chose our own drawing on the CPU with several threads and vector instructions, and one picture per window.
 
 **Switching.** Holding Alt and pressing Tab would use the switcher that Windows has, with its look, and a fault could leave Alt held down. We chose our own list.
 
@@ -78,8 +78,9 @@ Pictures come from worker threads, nearest card first. They are kept in memory o
 | Measure | Limit |
 | --- | --- |
 | Handling one touch update | Under 1 ms, as before |
-| First picture on the screen after the slide starts | Within 50 ms if the GPU parts are ready |
-| Drawing one frame on the CPU | Under 2 ms |
+| First picture on the screen after the slide starts | Within 50 ms if the drawing buffers are ready |
+| Drawing one frame at 2560 by 1600 | Under 8 ms for most frames |
+| Memory while the deck is open | Under 25 MB |
 | Memory with the action off, settings closed | Under 30 MB, as before |
 
 ## Checks

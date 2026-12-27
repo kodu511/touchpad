@@ -20,11 +20,11 @@ use crate::config::{Action, Config, ConfigFile, EdgeSettings, TapAction};
 use crate::cursor::{self, ClickBlock, Freeze};
 use crate::foreground;
 use crate::gesture::{Edge, Event, Recognizer, Spot, Strips};
-use crate::startup;
 use crate::tap::Taps;
 use crate::touchpad::{self, Input, Touches, Touchpad};
 use crate::tray::{Request, Tray};
 use crate::typing::{self, Sender};
+use crate::{splash, startup};
 
 /// The cursor unfreezes, and the click hook goes, if no touch report arrives
 /// for this long.
@@ -93,7 +93,8 @@ pub enum End {
     Restart,
 }
 
-pub fn run() -> Result<End> {
+/// `splash` plays the start animation and then opens the settings window.
+pub fn run(splash: bool) -> Result<End> {
     let config = Config::default();
     let pads: Vec<_> = touchpad::connected()
         .into_iter()
@@ -148,6 +149,10 @@ pub fn run() -> Result<End> {
     });
     if let Err(e) = &file {
         tray.notify(&format!("The settings file could not be opened: {e}"));
+    }
+
+    if splash && let Err(e) = splash::start() {
+        eprintln!("The start animation did not start: {e}");
     }
 
     let mut app = App {

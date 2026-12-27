@@ -1,8 +1,12 @@
-//! The surface that receives each rendered band: a DWM alpha-blended overlay
-//! window via banded `BitBlt`, or an in-memory buffer for tests.
+//! The surface that receives a frame: an overlay window that DWM blends with the
+//! desktop, or memory for tests. Every thread has a small strip to draw into and
+//! copies it to the window itself, so no buffer for the whole screen is needed.
 
+use std::ops::Range;
 use std::ptr::null_mut;
 use std::slice;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use windows::Win32::Foundation::{COLORREF, E_FAIL, HWND};
 use windows::Win32::Graphics::Gdi::{
@@ -12,12 +16,13 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::UI::WindowsAndMessaging::{LWA_ALPHA, SetLayeredWindowAttributes};
 use windows::core::{Owned, Result};
 
+use super::pool::Pool;
 #[cfg(test)]
 use crate::switcher::Picture;
 
-/// Maximum rows rendered per band. Keeps the scratch DIB under 2 MB at 2560 px
-/// wide while reducing band synchronization overhead.
-pub const BAND_ROWS: u32 = 192;
+/// How many rows a thread draws at a time. A strip this small stays in the cache
+/// of its core until it is copied.
+const STRIP_ROWS: u32 = 16;
 
 #[repr(C)]
 struct Margins {
@@ -45,24 +50,30 @@ enum Place {
 
 struct Overlay {
     window: HWND,
-    band_dc: HDC,
-    /// Freed after `Drop` deletes `band_dc`.
-    _band_bitmap: Owned<HBITMAP>,
-    band_pixels: *mut u32,
-    band_rows: u32,
+    pool: Pool,
+    /// One for each thread of the pool.
+    strips: Vec<Mutex<Strip>>,
 }
 
-impl Drop for Overlay {
+/// A bitmap in memory that Windows can copy to the window.
+struct Strip {
+    dc: HDC,
+    /// Freed after `Drop` deletes `dc`.
+    _bitmap: Owned<HBITMAP>,
+    pixels: *mut u32,
+}
+
+// Safety: Windows lets any thread use these, one at a time.
+unsafe impl Send for Strip {}
+
+impl Drop for Strip {
     fn drop(&mut self) {
-        let _ = unsafe { DeleteDC(self.band_dc) };
+        let _ = unsafe { DeleteDC(self.dc) };
     }
 }
 
 impl Overlay {
-    fn new(window: HWND, (width, height): (u32, u32)) -> Result<Self> {
-        let width = width.max(1);
-        let height = height.max(1);
-        let band_rows = height.min(BAND_ROWS);
+    fn new(window: HWND, (width, _): (u32, u32)) -> Result<Self> {
         let margins = Margins {
             left: -1,
             right: -1,
@@ -73,31 +84,22 @@ impl Overlay {
             SetLayeredWindowAttributes(window, COLORREF(0), 255, LWA_ALPHA)?;
             let _ = DwmExtendFrameIntoClientArea(window, &margins);
         }
-        let (band_dc, band_bitmap, band_pixels) = create_dib(width, band_rows)?;
+        let pool = Pool::new();
+        let strips = strips(&pool, width)?;
         Ok(Self {
             window,
-            band_dc,
-            _band_bitmap: band_bitmap,
-            band_pixels,
-            band_rows,
+            pool,
+            strips,
         })
-    }
-
-    fn resize(&mut self, (width, height): (u32, u32)) -> Result<()> {
-        let width = width.max(1);
-        let height = height.max(1);
-        let band_rows = height.min(BAND_ROWS);
-        let (band_dc, band_bitmap, band_pixels) = create_dib(width, band_rows)?;
-        let old_dc = std::mem::replace(&mut self.band_dc, band_dc);
-        let _ = unsafe { DeleteDC(old_dc) };
-        self._band_bitmap = band_bitmap;
-        self.band_pixels = band_pixels;
-        self.band_rows = band_rows;
-        Ok(())
     }
 }
 
-fn create_dib(width: u32, height: u32) -> Result<(HDC, Owned<HBITMAP>, *mut u32)> {
+fn strips(pool: &Pool, width: u32) -> Result<Vec<Mutex<Strip>>> {
+    let strip = |_| create_dib(width, STRIP_ROWS).map(Mutex::new);
+    (0..pool.size()).map(strip).collect()
+}
+
+fn create_dib(width: u32, height: u32) -> Result<Strip> {
     let info = BITMAPINFO {
         bmiHeader: BITMAPINFOHEADER {
             biSize: size_of::<BITMAPINFOHEADER>() as u32,
@@ -122,7 +124,46 @@ fn create_dib(width: u32, height: u32) -> Result<(HDC, Owned<HBITMAP>, *mut u32)
             return Err(E_FAIL.into());
         }
         SelectObject(dc, (*bitmap).into());
-        Ok((dc, bitmap, memory.cast()))
+        Ok(Strip {
+            dc,
+            _bitmap: bitmap,
+            pixels: memory.cast(),
+        })
+    }
+}
+
+impl Strip {
+    /// Takes strips until none is left, draws them and copies them to the window.
+    fn draw_all(
+        &mut self,
+        window: HWND,
+        width: u32,
+        rows: &Range<u32>,
+        next: &AtomicU32,
+        render: &(dyn Fn(&mut [u32], u32) + Sync),
+    ) -> Result<()> {
+        let target = unsafe { GetDC(Some(window)) };
+        if target.is_invalid() {
+            return Err(E_FAIL.into());
+        }
+        let mut result = Ok(());
+        while result.is_ok() {
+            let y = next.fetch_add(STRIP_ROWS, Ordering::Relaxed);
+            if y >= rows.end {
+                break;
+            }
+            let count = (rows.end - y).min(STRIP_ROWS);
+            unsafe {
+                let len = (width * count) as usize;
+                render(slice::from_raw_parts_mut(self.pixels, len), y);
+                let (w, h) = (width as i32, count as i32);
+                result = BitBlt(target, 0, y as i32, w, h, Some(self.dc), 0, 0, SRCCOPY);
+                // The next strip goes into the same memory.
+                let _ = GdiFlush();
+            }
+        }
+        unsafe { ReleaseDC(Some(window), target) };
+        result
     }
 }
 
@@ -147,7 +188,7 @@ impl Screen {
         }
         match &mut self.place {
             Place::Memory(pixels) => pixels.resize(size.0 as usize * size.1 as usize, 0),
-            Place::Window(overlay) => overlay.resize(size)?,
+            Place::Window(overlay) => overlay.strips = strips(&overlay.pool, size.0)?,
         }
         self.size = size;
         Ok(())
@@ -162,53 +203,41 @@ impl Screen {
         }
     }
 
-    /// Renders the screen band by band and presents each band immediately.
-    pub fn render_bands(&mut self, mut render: impl FnMut(&mut [u32], u32, u32)) -> Result<()> {
+    /// Draws `rows` and leaves the others as they are. `render` gets a buffer for
+    /// the whole rows that start at a number.
+    pub fn draw(
+        &mut self,
+        rows: Range<u32>,
+        render: &(dyn Fn(&mut [u32], u32) + Sync),
+    ) -> Result<()> {
         let (width, height) = self.size;
+        let rows = rows.start..rows.end.min(height);
+        if rows.is_empty() {
+            return Ok(());
+        }
         match &mut self.place {
             Place::Memory(pixels) => {
-                let mut y = 0;
-                while y < height {
-                    let rows = (height - y).min(BAND_ROWS);
-                    let start = (y * width) as usize;
-                    let end = ((y + rows) * width) as usize;
-                    render(&mut pixels[start..end], y, rows);
-                    y += rows;
+                let place = (rows.start * width) as usize..(rows.end * width) as usize;
+                render(&mut pixels[place], rows.start);
+                Ok(())
+            }
+            Place::Window(overlay) => {
+                let window = overlay.window.0 as isize;
+                let strips = &overlay.strips;
+                let next = AtomicU32::new(rows.start);
+                let failed = AtomicBool::new(false);
+                overlay.pool.run(&|id| {
+                    let mut strip = strips[id].lock().unwrap();
+                    let copied = strip.draw_all(HWND(window as _), width, &rows, &next, render);
+                    if copied.is_err() {
+                        failed.store(true, Ordering::Relaxed);
+                    }
+                });
+                if failed.into_inner() {
+                    return Err(E_FAIL.into());
                 }
                 Ok(())
             }
-            Place::Window(overlay) => unsafe {
-                let wdc = GetDC(Some(overlay.window));
-                if wdc.is_invalid() {
-                    return Err(E_FAIL.into());
-                }
-                let mut y = 0;
-                let mut result = Ok(());
-                while y < height {
-                    let rows = (height - y).min(overlay.band_rows);
-                    let len = (width * rows) as usize;
-                    let buf = slice::from_raw_parts_mut(overlay.band_pixels, len);
-                    render(buf, y, rows);
-                    if let Err(e) = BitBlt(
-                        wdc,
-                        0,
-                        y as i32,
-                        width as i32,
-                        rows as i32,
-                        Some(overlay.band_dc),
-                        0,
-                        0,
-                        SRCCOPY,
-                    ) {
-                        result = Err(e);
-                        break;
-                    }
-                    y += rows;
-                }
-                let _ = GdiFlush();
-                ReleaseDC(Some(overlay.window), wdc);
-                result
-            },
         }
     }
 

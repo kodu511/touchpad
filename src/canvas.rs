@@ -1,5 +1,6 @@
 //! Draws smooth shapes and text into memory, with transparency.
 
+use std::path::Path;
 use std::ptr::null_mut;
 use std::sync::Once;
 use std::sync::atomic::{AtomicPtr, Ordering};
@@ -102,6 +103,23 @@ impl Canvas {
             len,
             bitmap,
             graphics,
+        }
+    }
+
+    /// A square with the picture from a file, scaled with smoothing. `None` if
+    /// the file cannot be read.
+    pub fn from_file(path: &Path, side: i32) -> Option<Self> {
+        let canvas = Self::new(side, side);
+        let mut image = null_mut();
+        unsafe {
+            if GdipLoadImageFromFile(&HSTRING::from(path), &mut image) != Ok {
+                return None;
+            }
+            GdipSetInterpolationMode(canvas.graphics, InterpolationModeHighQualityBicubic);
+            let side = side as f32;
+            let drawn = GdipDrawImageRect(canvas.graphics, image, 0.0, 0.0, side, side);
+            GdipDisposeImage(image);
+            (drawn == Ok).then_some(canvas)
         }
     }
 
@@ -276,9 +294,14 @@ impl Canvas {
     /// Shows the canvas as the content of a layered window, including its
     /// transparency. Without a position the window stays where it is.
     pub fn show_on(&self, window: HWND, position: Option<POINT>) -> Result<()> {
+        self.show_faded(window, position, 1.0)
+    }
+
+    /// Like `show_on`, with an opacity from 0 to 1 for the whole window.
+    pub fn show_faded(&self, window: HWND, position: Option<POINT>, opacity: f32) -> Result<()> {
         let blend = BLENDFUNCTION {
             BlendOp: AC_SRC_OVER as u8,
-            SourceConstantAlpha: 255,
+            SourceConstantAlpha: (opacity * 255.0).round() as u8,
             AlphaFormat: AC_SRC_ALPHA as u8,
             ..Default::default()
         };

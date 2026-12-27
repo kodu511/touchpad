@@ -16,9 +16,8 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{HSTRING, PCWSTR, Result, w};
 
-use crate::canvas::{Canvas, Rect};
 use crate::update::{News, Status, Updater};
-use crate::{settings, theme};
+use crate::{logo, settings};
 
 const ICON_ID: u32 = 1;
 /// Mouse events on the icon.
@@ -249,7 +248,7 @@ extern "system" fn on_message(
         WM_SETTINGS_CHANGED => {
             with_state(|state| (state.tell)(Request::ReloadSettings));
         }
-        // Windows sends this when the user switches between light and dark.
+        // The size of the icon may have changed.
         WM_SETTINGCHANGE => {
             with_state(|state| state.update_icon(window, NIM_MODIFY));
         }
@@ -353,7 +352,7 @@ impl State {
     fn update_icon(&mut self, window: HWND, change: NOTIFY_ICON_MESSAGE) {
         let paused = self.shared.paused.load(Ordering::Relaxed);
         let size = unsafe { GetSystemMetrics(SM_CXSMICON) };
-        let icon = draw_icon(size, theme::taskbar_is_light(), paused).icon();
+        let icon = logo::icon(size, paused).icon();
         let mut data = self.data(window);
         data.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
         data.uCallbackMessage = WM_ICON;
@@ -395,29 +394,6 @@ fn copy_text(text: &str, target: &mut [u16]) {
     }
 }
 
-/// A touchpad outline with a bold bar on each active edge.
-pub fn draw_icon(size: i32, light: bool, paused: bool) -> Canvas {
-    let mut canvas = Canvas::new(size, size);
-    let unit = size as f32 / 16.0;
-    let rect = |x: f32, y: f32, w: f32, h: f32| Rect {
-        x: x * unit,
-        y: y * unit,
-        w: w * unit,
-        h: h * unit,
-    };
-    let color = if light { 0x00_00_00_00 } else { 0x00_FF_FF_FF };
-    let (outline, edges) = if paused {
-        (0x40_00_00_00 | color, 0x70_00_00_00 | color)
-    } else {
-        (0x90_00_00_00 | color, 0xFF_00_00_00 | color)
-    };
-    canvas.outline(rect(1.5, 2.5, 13.0, 11.0), 2.0 * unit, unit, outline);
-    canvas.fill(rect(0.0, 4.0, 3.0, 7.0), 1.0 * unit, edges);
-    canvas.fill(rect(13.0, 4.0, 3.0, 7.0), 1.0 * unit, edges);
-    canvas.fill(rect(4.5, 12.0, 7.0, 3.0), 1.0 * unit, edges);
-    canvas
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -427,25 +403,5 @@ mod tests {
         let mut target = [0u16; 4];
         copy_text("abcdef", &mut target);
         assert_eq!(target, [97, 98, 99, 0]);
-    }
-
-    /// Writes pictures of the icon to `target/preview`.
-    #[test]
-    #[ignore = "writes files"]
-    fn preview() {
-        std::fs::create_dir_all("target/preview").unwrap();
-        for (name, size, light, paused) in [
-            ("icon-dark", 16, false, false),
-            ("icon-light", 32, true, false),
-            ("icon-paused", 32, false, true),
-        ] {
-            let canvas = draw_icon(size, light, paused);
-            let bytes: Vec<u8> = canvas
-                .pixels()
-                .iter()
-                .flat_map(|p| p.to_le_bytes())
-                .collect();
-            std::fs::write(format!("target/preview/{name}-{size}x{size}.bgra"), bytes).unwrap();
-        }
     }
 }

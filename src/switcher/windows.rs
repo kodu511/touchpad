@@ -3,10 +3,10 @@
 
 use std::iter::successors;
 use std::os::windows::ffi::OsStrExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::ptr::null_mut;
 use std::time::{Duration, Instant};
-use std::{slice, thread};
+use std::{fs, slice, thread};
 
 use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
@@ -18,10 +18,15 @@ use windows::Win32::Graphics::Gdi::{
     HALFTONE, HBITMAP, HDC, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromRect, PatBlt,
     ReleaseDC, SRCCOPY, SelectObject, SetBrushOrgEx, SetStretchBltMode, StretchBlt, WHITENESS,
 };
+use windows::Win32::Storage::EnhancedStorage::PKEY_AppUserModel_ID;
+use windows::Win32::Storage::Packaging::Appx::{
+    GetPackagePathByFullName, GetPackagesByPackageFamily,
+};
 use windows::Win32::Storage::Xps::{PRINT_WINDOW_FLAGS, PrintWindow};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     INPUT, INPUT_0, INPUT_MOUSE, IsWindowEnabled, MOUSEEVENTF_MOVE, MOUSEINPUT, SendInput,
 };
+use windows::Win32::UI::Shell::PropertiesSystem::{IPropertyStore, SHGetPropertyStoreForWindow};
 use windows::Win32::UI::WindowsAndMessaging::{
     DI_MASK, DI_NORMAL, DrawIconEx, EnumChildWindows, EnumWindows, GA_ROOT, GA_ROOTOWNER,
     GCLP_HICON, GW_OWNER, GWL_EXSTYLE, GetAncestor, GetClassLongPtrW, GetForegroundWindow,
@@ -32,9 +37,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SetForegroundWindow, ShowWindowAsync, WDA_NONE, WINDOW_EX_STYLE, WINDOWPLACEMENT, WM_GETICON,
     WM_NULL, WPF_RESTORETOMAXIMIZED, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
 };
-use windows::core::{BOOL, Owned};
+use windows::core::{BOOL, HSTRING, Owned, PCWSTR, PWSTR};
 
-use crate::foreground;
+use crate::canvas::Canvas;
+use crate::foreground::{self, Program};
 
 use super::Picture;
 
@@ -42,6 +48,8 @@ use super::Picture;
 const MAX_CHAIN: usize = 64;
 /// The alpha of a pixel that hides what is behind it.
 const OPAQUE: u32 = 0xFF00_0000;
+/// Describes a package from the Store.
+const MANIFEST: &str = "AppxManifest.xml";
 
 #[derive(Debug, Clone)]
 pub struct Window {
@@ -77,9 +85,14 @@ pub fn in_front(windows: &[Window]) -> Option<usize> {
         .or_else(|| listed(representative(front)))
 }
 
-/// A picture of the visible frame, made smaller to fit into `limit` if needed.
-/// `None` if the window is minimized, hangs, protects its content or is empty.
-pub fn picture(window: &Window, limit: (u32, u32)) -> Option<Picture> {
+/// Calls `make` with the size and the pixels of a picture of the visible frame,
+/// made smaller to fit into `limit` if needed. The alpha has no meaning. `None`
+/// if the window is minimized, hangs, protects its content or is empty.
+pub fn picture<T>(
+    window: &Window,
+    limit: (u32, u32),
+    make: impl FnOnce(u32, u32, &[u32]) -> T,
+) -> Option<T> {
     let hwnd = window.hwnd();
     // PrintWindow would wait for a window that hangs, so it has to answer first.
     if unsafe { IsIconic(hwnd) }.as_bool() || ask(hwnd, WM_NULL, 0, 200).is_none() {
@@ -148,16 +161,11 @@ pub fn picture(window: &Window, limit: (u32, u32)) -> Option<Picture> {
         }
     }
     drop(ddb);
-    let mut pixels: Vec<u32> = small.pixels().iter().map(|&p| p | OPAQUE).collect();
-    if pixels.iter().all(|&p| p == OPAQUE) {
+    let pixels = small.pixels();
+    if pixels.iter().all(|&p| p | OPAQUE == OPAQUE) {
         return None;
     }
-    pixels.shrink_to_fit();
-    Some(Picture {
-        width: out_w,
-        height: out_h,
-        pixels,
-    })
+    Some(make(out_w, out_h, pixels))
 }
 
 /// The icon of the window, or of its program, about `size` pixels wide.
@@ -167,9 +175,19 @@ pub fn icon(window: &Window, size: u32) -> Option<Picture> {
     let hwnd = window.hwnd();
     let target = uwp_child(hwnd).unwrap_or(hwnd);
     let program = foreground::owner(target).or_else(|| foreground::owner(hwnd));
+    // A minimized Store app is not in its window, which leaves only its host.
+    if program.as_ref().is_some_and(hosts_store_apps)
+        && let Some(icon) = hosted_icon(hwnd, size)
+    {
+        return Some(icon);
+    }
+
     let own = own_icon(hwnd).or_else(|| (target != hwnd).then(|| own_icon(target)).flatten());
     let from_window = || own.and_then(|(icon, _)| draw_icon(icon, size));
-    let from_file = || file_icon(&program.as_ref()?.path, size);
+    let from_file = || {
+        let path = &program.as_ref()?.path;
+        store_icon(path, size).or_else(|| file_icon(path, size))
+    };
 
     // The icon of a window is often only 32 pixels wide, and the file has a
     // sharper one. But the file of a program like Python has the wrong icon.
@@ -181,14 +199,16 @@ pub fn icon(window: &Window, size: u32) -> Option<Picture> {
     }
 }
 
+fn hosts_store_apps(program: &Program) -> bool {
+    let name = program.name();
+    name.eq_ignore_ascii_case("ApplicationFrameHost.exe")
+}
+
 /// For Store apps hosted inside `ApplicationFrameHost.exe`, finds the child
 /// window owned by the actual app process so its executable icon can be read.
 fn uwp_child(hwnd: HWND) -> Option<HWND> {
     let owner = foreground::owner(hwnd)?;
-    if !owner
-        .name()
-        .eq_ignore_ascii_case("ApplicationFrameHost.exe")
-    {
+    if !hosts_store_apps(&owner) {
         return None;
     }
     let mut host_pid = 0u32;
@@ -670,6 +690,114 @@ fn icon_width(icon: HICON) -> u32 {
     bitmap_size(*mask).0
 }
 
+/// The icon of an app from the Store. Its program file often has only a small one.
+fn store_icon(program: &Path, size: u32) -> Option<Picture> {
+    let name = program.file_name()?.to_str()?;
+    // Looking only at the path keeps this free for every other program.
+    let is_package = |folder: &&Path| {
+        let parent = folder.parent().and_then(Path::file_name);
+        parent.is_some_and(|name| name.eq_ignore_ascii_case("WindowsApps"))
+    };
+    let folder = program.ancestors().skip(1).find(is_package)?;
+    let icon = package_icon(folder, &format!("{name}\""), size)?;
+    // A small one is no better than that of the window or the program file.
+    (icon.1 >= size.min(256)).then_some(icon.0)
+}
+
+/// The icon of the Store app that a window of the host belongs to.
+fn hosted_icon(hwnd: HWND, size: u32) -> Option<Picture> {
+    let store: IPropertyStore = unsafe { SHGetPropertyStoreForWindow(hwnd) }.ok()?;
+    let id = unsafe { store.GetValue(&PKEY_AppUserModel_ID) }.ok()?;
+    let id = id.to_string();
+    let (family, app) = id.split_once('!')?;
+    let icon = package_icon(&package_folder(family)?, &format!("Id=\"{app}\""), size)?;
+    Some(icon.0)
+}
+
+/// Where an installed package is, from the name of its family.
+fn package_folder(family: &str) -> Option<PathBuf> {
+    let family = HSTRING::from(family);
+    let (mut count, mut length) = (0, 0);
+    // The first call only asks for the sizes, and reports that as an error.
+    let _ = unsafe { GetPackagesByPackageFamily(&family, &mut count, None, &mut length, None) };
+    let mut names = vec![PWSTR::null(); count as usize];
+    let mut text = vec![0; length as usize];
+    let (start, buffer) = (names.as_mut_ptr(), PWSTR(text.as_mut_ptr()));
+    unsafe {
+        let found =
+            GetPackagesByPackageFamily(&family, &mut count, Some(start), &mut length, Some(buffer));
+        found.ok().ok()?;
+    }
+    let name = names.get(..count as usize)?.first()?;
+    let mut path = [0; 1024];
+    let mut length = path.len() as u32;
+    let buffer = Some(PWSTR(path.as_mut_ptr()));
+    let found = unsafe { GetPackagePathByFullName(PCWSTR(name.0), &mut length, buffer) };
+    found.ok().ok()?;
+    // The length counts the zero at the end.
+    let path = path.get(..length.checked_sub(1)? as usize)?;
+    Some(String::from_utf16(path).ok()?.into())
+}
+
+/// The icon of the app in a package whose entry in the manifest has `key`, and
+/// the width of its file.
+fn package_icon(folder: &Path, key: &str, size: u32) -> Option<(Picture, u32)> {
+    let manifest = fs::read_to_string(folder.join(MANIFEST)).ok()?;
+    let logo = folder.join(logo(&manifest, key)?);
+    let stem = logo.file_stem()?.to_str()?.to_lowercase();
+    let files = fs::read_dir(logo.parent()?).ok()?.flatten();
+    // Few apps have an icon that is larger than 256 pixels.
+    let least = size.min(256);
+    // The smallest that is large enough, or else the largest.
+    let rank = |side: u32, plain: bool| (least.saturating_sub(side), !plain, side);
+    let (_, side, path) = files
+        .filter_map(|file| {
+            let name = file.file_name().to_str()?.to_lowercase();
+            let end = name.strip_prefix(&stem)?;
+            let (side, plain) = logo_variant(end)?;
+            Some((rank(side, plain), side, file.path()))
+        })
+        .min()?;
+    let canvas = Canvas::from_file(&path, size as i32)?;
+    Some((icon_picture(canvas.pixels().to_vec(), size, size)?, side))
+}
+
+/// The path of the logo of an app in the manifest of its package. The entry of
+/// the app has `key`, or else it is the first.
+fn logo(manifest: &str, key: &str) -> Option<PathBuf> {
+    let key = key.to_lowercase();
+    // This leaves out `<Applications>`, which has them all.
+    let apps = || {
+        let parts = manifest.split("<Application").skip(1);
+        parts.filter(|part| part.starts_with(char::is_whitespace))
+    };
+    let runs = |app: &&str| {
+        let tag = app.split('>').next().unwrap_or_default();
+        let tag = tag.to_lowercase();
+        // The name of another program can end in the same letters.
+        let starts = |(at, _)| tag[..at].ends_with([' ', '\t', '\r', '\n', '"', '/', '\\']);
+        tag.match_indices(&key).any(starts)
+    };
+    let app = apps().find(runs).or_else(|| apps().next())?;
+    let (_, value) = app.split_once("Square44x44Logo=\"")?;
+    Some(value.split_once('"')?.0.into())
+}
+
+/// The width of a logo, and whether it has no plate behind it, from the end of
+/// its file name. `None` if it has no width or is for another theme.
+fn logo_variant(end: &str) -> Option<(u32, bool)> {
+    if !end.starts_with('.')
+        || !end.ends_with(".png")
+        || end.contains("contrast-")
+        || end.contains("light")
+    {
+        return None;
+    }
+    let (_, side) = end.split_once("targetsize-")?;
+    let digits = side.split(|c: char| !c.is_ascii_digit()).next()?;
+    Some((digits.parse().ok()?, end.contains("altform-unplated")))
+}
+
 /// The first icon in a program file.
 fn file_icon(path: &Path, size: u32) -> Option<Picture> {
     let mut name = [0; 260];
@@ -761,7 +889,7 @@ mod tests {
             frame: RECT::default(),
             minimized: false,
         };
-        assert!(picture(&gone, (100, 100)).is_none());
+        assert!(picture(&gone, (100, 100), |_, _, _| ()).is_none());
         assert!(icon(&gone, 32).is_none());
         assert!(!activate(&gone));
     }
@@ -912,6 +1040,67 @@ mod tests {
         assert_eq!(at(32, 32), 0xFF00_00FF);
         assert_eq!(at(2, 2), 0);
         assert_eq!(at(60, 32), 0);
+    }
+
+    #[test]
+    fn a_store_app_has_the_sharp_icon_from_its_package() {
+        let temp = std::env::temp_dir().join(format!("touchpad-icon-{}", std::process::id()));
+        let folder = temp.join("WindowsApps").join("Package");
+        let assets = folder.join("Assets");
+        fs::create_dir_all(&assets).unwrap();
+        let manifest = r#"<Applications><Application
+            Id="A" Executable="NotMain.exe"><uap:VisualElements
+            Square44x44Logo="Assets\Other.png"/></Application>
+            <Application Id="B" Executable="App\Main.exe"><uap:VisualElements
+            Square44x44Logo="Assets\Logo.png"/></Application></Applications>"#;
+        fs::write(folder.join("AppxManifest.xml"), manifest).unwrap();
+        let png = include_bytes!("../../assets/settings.png");
+        for name in ["Logo.png", "Logo.targetsize-256_altform-unplated.png"] {
+            fs::write(assets.join(name), png).unwrap();
+        }
+        let program = folder.join("App").join("main.exe");
+        let picture = store_icon(&program, 64);
+        fs::rename(
+            assets.join("Logo.targetsize-256_altform-unplated.png"),
+            assets.join("Logo.targetsize-48.png"),
+        )
+        .unwrap();
+        let small = store_icon(&program, 64);
+        let hosted = package_icon(&folder, "Id=\"B\"", 64);
+        fs::remove_dir_all(&temp).unwrap();
+        assert!(small.is_none());
+        assert_eq!(hosted.unwrap().1, 48);
+        let picture = picture.unwrap();
+        assert_eq!((picture.width, picture.height), (64, 64));
+
+        assert_eq!(
+            logo(manifest, "NOTMAIN.exe\""),
+            Some(r"Assets\Other.png".into())
+        );
+        assert_eq!(logo(manifest, "Id=\"B\""), Some(r"Assets\Logo.png".into()));
+        assert_eq!(package_folder("no such family"), None);
+        assert_eq!(logo("<Package/>", "main.exe"), None);
+        let program = std::env::current_exe().unwrap();
+        assert!(store_icon(&program, 64).is_none());
+    }
+
+    #[test]
+    fn a_logo_for_another_theme_is_not_used() {
+        let plain = ".targetsize-256_altform-unplated.png";
+        assert_eq!(logo_variant(plain), Some((256, true)));
+        let swapped = ".altform-unplated_targetsize-48.png";
+        assert_eq!(logo_variant(swapped), Some((48, true)));
+        assert_eq!(logo_variant(".targetsize-32.png"), Some((32, false)));
+        for other in [
+            ".png",
+            ".scale-200.png",
+            "list.targetsize-256.png",
+            ".targetsize-256.svg",
+            ".targetsize-256_altform-lightunplated.png",
+            ".targetsize-256_altform-unplated_contrast-black.png",
+        ] {
+            assert_eq!(logo_variant(other), None, "{other}");
+        }
     }
 
     #[test]

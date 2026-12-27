@@ -91,9 +91,11 @@ The track action shows no level. It shows "No next track" or "No previous track"
 | External brightness | DDC/CI, on another thread, at a lower rate. |
 | Slow devices | Each thread keeps only the newest level and skips older ones, so a slow monitor cannot delay the gesture. |
 | Keys, scroll and zoom | The Windows SendInput call. |
-| Window switcher | Direct3D 11 and DirectComposition on its own thread. GPU resources are created only when a finger lands on an edge with this action, and freed after a minute without use. |
+| Window switcher | Drawn on the CPU by several threads, straight into a window of its own, because GPU drawing takes more than 100 MB. The cards near the chosen one have pictures as sharp as the screen, and the others get sharper when the user moves to them. All pictures together take about 10 MB, and only while the deck is open. |
 | Programs | The program in front is found by its file name and the product name in its version information, when a finger lands. The changes of that program are merged into a full set of settings, so the recognizer and the actions never know about programs. |
 | Settings window | A separate process started from the same `.exe`. Closing it frees its memory. |
+| Start animation | `splash.rs`, a separate process started as `touchpad splash`. The app starts it after it finds a touchpad, and a second copy of the app plays it itself. The process takes the focus and then opens the settings window itself, because Windows gives the focus only to the program that already has it. The entry that starts the app with Windows, and the restart for an update, pass `startup`, which skips the animation and the window. |
+| Logo | `logo.rs` draws it for the tray, the settings window and the start animation. `assets/icon.svg` and `assets/icon.ico` have the same shape. |
 | Saved settings | A text file in `%APPDATA%\touchpad`. |
 | Updates | `update.rs` reads `update.txt` from the newest release with WinHTTP, one minute after the start and then every 4 hours. The file has the version and the SHA-256 of the `.exe`. A new version is saved as `touchpad.new.exe`. Windows lets a running `.exe` be renamed, so when the user restarts or quits the app, the old one becomes `touchpad.old.exe` and the new one takes its place. The new copy deletes the old file after a minute. The checksum finds a damaged download, but it comes from the same place as the `.exe`, so it does not protect against a stolen GitHub account. |
 

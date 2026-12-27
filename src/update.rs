@@ -17,6 +17,8 @@ use windows::Win32::Networking::WinHttp::*;
 use windows::Win32::Security::Cryptography::{BCRYPT_SHA256_ALG_HANDLE, BCryptHash};
 use windows::core::{HSTRING, PCWSTR, w};
 
+use crate::startup;
+
 const HOST: PCWSTR = w!("github.com");
 /// The network is often not ready right after signing in.
 const FIRST_CHECK: Duration = Duration::from_secs(60);
@@ -188,9 +190,11 @@ impl Updater {
 /// Windows cannot start it.
 pub fn restart() -> io::Result<()> {
     let program = env::current_exe()?;
-    if let Err(e) = Command::new(&program).spawn() {
+    // The user did not open the app, so it goes back to the tray without a window.
+    let start = || Command::new(&program).arg(startup::ARGUMENT).spawn();
+    if let Err(e) = start() {
         fs::rename(old_file(&program), &program)?;
-        Command::new(&program).spawn()?;
+        start()?;
         return Err(e);
     }
     Ok(())
