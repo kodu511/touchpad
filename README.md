@@ -117,7 +117,7 @@ Install [Rust](https://rustup.rs) and the Visual Studio C++ build tools, then ru
 cargo build --release
 ```
 
-The result is `target\release\touchpad.exe`. `cargo test` runs the tests. [docs/plan.md](docs/plan.md) describes how the app works.
+The result is `target\release\touchpad.exe`. `cargo test` runs the tests. If the app is running from that folder, add `--target-dir target/try` to build a second copy next to it. [docs/plan.md](docs/plan.md) describes how the app works.
 
 ## License
 

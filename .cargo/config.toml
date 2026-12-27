@@ -1,3 +1,8 @@
 # Builds the Visual C++ runtime into the .exe, because not every laptop has it.
 [target.x86_64-pc-windows-msvc]
 rustflags = ["-C", "target-feature=+crt-static"]
+
+# Keeps compiled libraries in one place, so a build with another `--target-dir`
+# reuses them. The .exe still goes to the target folder that was asked for.
+[build]
+build-dir = "target/build"
