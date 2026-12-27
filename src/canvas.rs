@@ -1,5 +1,6 @@
 //! Draws smooth shapes and text into memory, with transparency.
 
+use std::path::Path;
 use std::ptr::null_mut;
 use std::sync::Once;
 use std::sync::atomic::{AtomicPtr, Ordering};
@@ -102,6 +103,23 @@ impl Canvas {
             len,
             bitmap,
             graphics,
+        }
+    }
+
+    /// A square with the picture from a file, scaled with smoothing. `None` if
+    /// the file cannot be read.
+    pub fn from_file(path: &Path, side: i32) -> Option<Self> {
+        let canvas = Self::new(side, side);
+        let mut image = null_mut();
+        unsafe {
+            if GdipLoadImageFromFile(&HSTRING::from(path), &mut image) != Ok {
+                return None;
+            }
+            GdipSetInterpolationMode(canvas.graphics, InterpolationModeHighQualityBicubic);
+            let side = side as f32;
+            let drawn = GdipDrawImageRect(canvas.graphics, image, 0.0, 0.0, side, side);
+            GdipDisposeImage(image);
+            (drawn == Ok).then_some(canvas)
         }
     }
 

@@ -3,10 +3,10 @@
 
 use std::iter::successors;
 use std::os::windows::ffi::OsStrExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::ptr::null_mut;
 use std::time::{Duration, Instant};
-use std::{slice, thread};
+use std::{fs, slice, thread};
 
 use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
@@ -18,10 +18,15 @@ use windows::Win32::Graphics::Gdi::{
     HALFTONE, HBITMAP, HDC, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromRect, PatBlt,
     ReleaseDC, SRCCOPY, SelectObject, SetBrushOrgEx, SetStretchBltMode, StretchBlt, WHITENESS,
 };
+use windows::Win32::Storage::EnhancedStorage::PKEY_AppUserModel_ID;
+use windows::Win32::Storage::Packaging::Appx::{
+    GetPackagePathByFullName, GetPackagesByPackageFamily,
+};
 use windows::Win32::Storage::Xps::{PRINT_WINDOW_FLAGS, PrintWindow};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     INPUT, INPUT_0, INPUT_MOUSE, IsWindowEnabled, MOUSEEVENTF_MOVE, MOUSEINPUT, SendInput,
 };
+use windows::Win32::UI::Shell::PropertiesSystem::{IPropertyStore, SHGetPropertyStoreForWindow};
 use windows::Win32::UI::WindowsAndMessaging::{
     DI_MASK, DI_NORMAL, DrawIconEx, EnumChildWindows, EnumWindows, GA_ROOT, GA_ROOTOWNER,
     GCLP_HICON, GW_OWNER, GWL_EXSTYLE, GetAncestor, GetClassLongPtrW, GetForegroundWindow,
@@ -32,9 +37,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SetForegroundWindow, ShowWindowAsync, WDA_NONE, WINDOW_EX_STYLE, WINDOWPLACEMENT, WM_GETICON,
     WM_NULL, WPF_RESTORETOMAXIMIZED, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
 };
-use windows::core::{BOOL, Owned};
+use windows::core::{BOOL, HSTRING, Owned, PCWSTR, PWSTR};
 
-use crate::foreground;
+use crate::canvas::Canvas;
+use crate::foreground::{self, Program};
 
 use super::Picture;
 
@@ -42,6 +48,8 @@ use super::Picture;
 const MAX_CHAIN: usize = 64;
 /// The alpha of a pixel that hides what is behind it.
 const OPAQUE: u32 = 0xFF00_0000;
+/// Describes a package from the Store.
+const MANIFEST: &str = "AppxManifest.xml";
 
 #[derive(Debug, Clone)]
 pub struct Window {
@@ -169,7 +177,16 @@ pub fn icon(window: &Window, size: u32) -> Option<Picture> {
     let program = foreground::owner(target).or_else(|| foreground::owner(hwnd));
     let own = own_icon(hwnd).or_else(|| (target != hwnd).then(|| own_icon(target)).flatten());
     let from_window = || own.and_then(|(icon, _)| draw_icon(icon, size));
-    let from_file = || file_icon(&program.as_ref()?.path, size);
+    let from_file = || {
+        let path = &program.as_ref()?.path;
+        store_icon(path, size).or_else(|| file_icon(path, size))
+    };
+    // A minimized Store app is not in its window, which leaves only its host.
+    if program.as_ref().is_some_and(hosts_store_apps)
+        && let Some(icon) = hosted_icon(hwnd, size)
+    {
+        return Some(icon);
+    }
 
     // The icon of a window is often only 32 pixels wide, and the file has a
     // sharper one. But the file of a program like Python has the wrong icon.
@@ -181,14 +198,16 @@ pub fn icon(window: &Window, size: u32) -> Option<Picture> {
     }
 }
 
+fn hosts_store_apps(program: &Program) -> bool {
+    let name = program.name();
+    name.eq_ignore_ascii_case("ApplicationFrameHost.exe")
+}
+
 /// For Store apps hosted inside `ApplicationFrameHost.exe`, finds the child
 /// window owned by the actual app process so its executable icon can be read.
 fn uwp_child(hwnd: HWND) -> Option<HWND> {
     let owner = foreground::owner(hwnd)?;
-    if !owner
-        .name()
-        .eq_ignore_ascii_case("ApplicationFrameHost.exe")
-    {
+    if !hosts_store_apps(&owner) {
         return None;
     }
     let mut host_pid = 0u32;
@@ -670,6 +689,92 @@ fn icon_width(icon: HICON) -> u32 {
     bitmap_size(*mask).0
 }
 
+/// The icon of an app from the Store. Its program file often has only a small one.
+fn store_icon(program: &Path, size: u32) -> Option<Picture> {
+    let name = program.file_name()?.to_str()?;
+    let mut folders = program.ancestors().skip(1).take(4);
+    let folder = folders.find(|folder| folder.join(MANIFEST).is_file())?;
+    package_icon(folder, name, size)
+}
+
+/// The icon of the Store app that a window of the host belongs to.
+fn hosted_icon(hwnd: HWND, size: u32) -> Option<Picture> {
+    let store: IPropertyStore = unsafe { SHGetPropertyStoreForWindow(hwnd) }.ok()?;
+    let id = unsafe { store.GetValue(&PKEY_AppUserModel_ID) }.ok()?;
+    let id = id.to_string();
+    let (family, app) = id.split_once('!')?;
+    package_icon(&package_folder(family)?, &format!("Id=\"{app}\""), size)
+}
+
+/// Where an installed package is, from the name of its family.
+fn package_folder(family: &str) -> Option<PathBuf> {
+    let family = HSTRING::from(family);
+    let (mut count, mut length) = (0, 0);
+    // The first call only asks for the sizes, and reports that as an error.
+    let _ = unsafe { GetPackagesByPackageFamily(&family, &mut count, None, &mut length, None) };
+    let mut names = vec![PWSTR::null(); count as usize];
+    let mut text = vec![0; length as usize];
+    let (start, buffer) = (names.as_mut_ptr(), PWSTR(text.as_mut_ptr()));
+    unsafe {
+        let found =
+            GetPackagesByPackageFamily(&family, &mut count, Some(start), &mut length, Some(buffer));
+        found.ok().ok()?;
+    }
+    let name = names.first()?;
+    let mut path = [0; 1024];
+    let mut length = path.len() as u32;
+    let buffer = Some(PWSTR(path.as_mut_ptr()));
+    let found = unsafe { GetPackagePathByFullName(PCWSTR(name.0), &mut length, buffer) };
+    found.ok().ok()?;
+    // The length counts the zero at the end.
+    let path = path.get(..length.checked_sub(1)? as usize)?;
+    Some(String::from_utf16(path).ok()?.into())
+}
+
+/// The icon of the app in a package whose entry in the manifest has `key`.
+fn package_icon(folder: &Path, key: &str, size: u32) -> Option<Picture> {
+    let manifest = fs::read_to_string(folder.join(MANIFEST)).ok()?;
+    let logo = folder.join(logo(&manifest, key)?);
+    let stem = logo.file_stem()?.to_str()?.to_lowercase();
+    let files = fs::read_dir(logo.parent()?).ok()?.flatten();
+    // Few apps have an icon that is larger than 256 pixels.
+    let least = size.min(256);
+    let (_, path) = files
+        .filter_map(|file| {
+            let name = file.file_name().to_str()?.to_lowercase();
+            let (side, plain) = logo_variant(name.strip_prefix(&stem)?)?;
+            (side >= least).then(|| ((!plain, side), file.path()))
+        })
+        .min()?;
+    let canvas = Canvas::from_file(&path, size as i32)?;
+    icon_picture(canvas.pixels().to_vec(), size, size)
+}
+
+/// The path of the logo of an app in the manifest of its package. The entry of
+/// the app has `key`, or else it is the first.
+fn logo(manifest: &str, key: &str) -> Option<PathBuf> {
+    let key = key.to_lowercase();
+    let apps = || manifest.split("<Application ").skip(1);
+    let runs = |app: &&str| {
+        let tag = app.split('>').next().unwrap_or_default();
+        tag.to_lowercase().contains(&key)
+    };
+    let app = apps().find(runs).or_else(|| apps().next())?;
+    let (_, value) = app.split_once("Square44x44Logo=\"")?;
+    Some(value.split_once('"')?.0.into())
+}
+
+/// The width of a logo, and whether it has no plate behind it, from the end of
+/// its file name. `None` if it has no width or is for another theme.
+fn logo_variant(end: &str) -> Option<(u32, bool)> {
+    if !end.ends_with(".png") || end.contains("contrast-") || end.contains("light") {
+        return None;
+    }
+    let (_, side) = end.split_once("targetsize-")?;
+    let digits = side.split(|c: char| !c.is_ascii_digit()).next()?;
+    Some((digits.parse().ok()?, end.contains("altform-unplated")))
+}
+
 /// The first icon in a program file.
 fn file_icon(path: &Path, size: u32) -> Option<Picture> {
     let mut name = [0; 260];
@@ -912,6 +1017,54 @@ mod tests {
         assert_eq!(at(32, 32), 0xFF00_00FF);
         assert_eq!(at(2, 2), 0);
         assert_eq!(at(60, 32), 0);
+    }
+
+    #[test]
+    fn a_store_app_has_the_sharp_icon_from_its_package() {
+        let folder = std::env::temp_dir().join(format!("touchpad-icon-{}", std::process::id()));
+        let assets = folder.join("Assets");
+        fs::create_dir_all(&assets).unwrap();
+        let manifest = r#"<Application Id="A" Executable="other.exe"><uap:VisualElements
+            Square44x44Logo="Assets\Other.png"/></Application>
+            <Application Id="B" Executable="App\Main.exe"><uap:VisualElements
+            Square44x44Logo="Assets\Logo.png"/></Application>"#;
+        fs::write(folder.join("AppxManifest.xml"), manifest).unwrap();
+        let png = include_bytes!("../../assets/settings.png");
+        for name in ["Logo.png", "Logo.targetsize-256_altform-unplated.png"] {
+            fs::write(assets.join(name), png).unwrap();
+        }
+        let picture = store_icon(&folder.join("App/main.exe"), 64);
+        fs::remove_dir_all(&folder).unwrap();
+        let picture = picture.unwrap();
+        assert_eq!((picture.width, picture.height), (64, 64));
+
+        assert_eq!(
+            logo(manifest, "OTHER.exe"),
+            Some(r"Assets\Other.png".into())
+        );
+        assert_eq!(logo(manifest, "Id=\"B\""), Some(r"Assets\Logo.png".into()));
+        assert_eq!(package_folder("no such family"), None);
+        assert_eq!(logo("<Package/>", "main.exe"), None);
+        let program = std::env::current_exe().unwrap();
+        assert!(store_icon(&program, 64).is_none());
+    }
+
+    #[test]
+    fn a_logo_for_another_theme_is_not_used() {
+        let plain = ".targetsize-256_altform-unplated.png";
+        assert_eq!(logo_variant(plain), Some((256, true)));
+        let swapped = ".altform-unplated_targetsize-48.png";
+        assert_eq!(logo_variant(swapped), Some((48, true)));
+        assert_eq!(logo_variant(".targetsize-32.png"), Some((32, false)));
+        for other in [
+            ".png",
+            ".scale-200.png",
+            ".targetsize-256.svg",
+            ".targetsize-256_altform-lightunplated.png",
+            ".targetsize-256_altform-unplated_contrast-black.png",
+        ] {
+            assert_eq!(logo_variant(other), None, "{other}");
+        }
     }
 
     #[test]
