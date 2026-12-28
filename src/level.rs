@@ -20,6 +20,10 @@ pub trait Level {
     fn is_muted(&mut self) -> Result<bool> {
         Ok(false)
     }
+    /// Switches the sound on if it is off.
+    fn unmute(&mut self) -> Result<()> {
+        Ok(())
+    }
 }
 
 /// Movement the worker has not applied yet.
@@ -120,7 +124,10 @@ fn run<L: Level>(
             Ok(false) => {}
             Err(e) => eprintln!("{name} failed: {e}"),
         }
-        let muted = device.is_muted().unwrap_or(false);
+        let muted = device.is_muted().unwrap_or_else(|e| {
+            eprintln!("{name} failed: {e}");
+            false
+        });
         show(if muted { 0.0 } else { *level });
     }
 }
@@ -156,8 +163,8 @@ fn apply(device: &mut impl Level, level: &mut f64, delta: f64) -> Result<bool> {
         *level = next;
     }
     // Sliding up brings the sound back, also when the level is at its limit.
-    if delta > 0.0 && device.is_muted()? {
-        device.toggle_mute()?;
+    if delta > 0.0 {
+        device.unmute()?;
     }
     Ok(changed)
 }
@@ -224,6 +231,10 @@ mod tests {
         }
         fn is_muted(&mut self) -> Result<bool> {
             Ok(self.muted)
+        }
+        fn unmute(&mut self) -> Result<()> {
+            self.muted = false;
+            Ok(())
         }
     }
 
