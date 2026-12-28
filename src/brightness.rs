@@ -25,7 +25,7 @@ use crate::level::Level;
 const IOCTL_VIDEO_QUERY_SUPPORTED_BRIGHTNESS: u32 = 0x0023_0494;
 const IOCTL_VIDEO_QUERY_DISPLAY_BRIGHTNESS: u32 = 0x0023_0498;
 const IOCTL_VIDEO_SET_DISPLAY_BRIGHTNESS: u32 = 0x0023_049C;
-const DISPLAYPOLICY_DC: u8 = 1;
+const DISPLAYPOLICY_DC: u8 = 2;
 const DISPLAYPOLICY_BOTH: u8 = 3;
 
 #[repr(C)]
@@ -34,6 +34,17 @@ struct DisplayBrightness {
     policy: u8,
     ac_brightness: u8,
     dc_brightness: u8,
+}
+
+impl DisplayBrightness {
+    /// The level for the power source in use.
+    fn current(self) -> u8 {
+        if self.policy == DISPLAYPOLICY_DC {
+            self.dc_brightness
+        } else {
+            self.ac_brightness
+        }
+    }
 }
 
 #[link(name = "kernel32")]
@@ -154,13 +165,8 @@ impl Lcd {
         if ok == 0 {
             return Err(Error::from_thread());
         }
-        let value = if current.policy == DISPLAYPOLICY_DC {
-            current.dc_brightness
-        } else {
-            current.ac_brightness
-        };
         self.percent = None;
-        Ok(f64::from(value) / 100.0)
+        Ok(f64::from(current.current()) / 100.0)
     }
 
     fn set(&mut self, level: f64) -> Result<()> {
@@ -316,6 +322,19 @@ fn property(object: &IWbemClassObject, name: PCWSTR) -> Result<VARIANT> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_level_belongs_to_the_power_source_in_use() {
+        // The numbers of the policies are from ntddvdeo.h: 1 is mains, 2 is battery.
+        for (policy, level) in [(1, 80), (2, 30)] {
+            let answer = DisplayBrightness {
+                policy,
+                ac_brightness: 80,
+                dc_brightness: 30,
+            };
+            assert_eq!(answer.current(), level);
+        }
+    }
 
     #[test]
     fn nearest_picks_closest_supported_level() {
