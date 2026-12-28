@@ -542,100 +542,6 @@ fn fit((width, height): (u32, u32), limit: (u32, u32)) -> (u32, u32) {
     (side(w), side(h))
 }
 
-/// Cuts `crop` out of a picture with rows of `stride` pixels, makes it opaque
-/// and shrinks it into `limit`. `None` if all is black, because then the window
-/// has drawn nothing.
-#[cfg(test)]
-fn cut_out(pixels: &[u32], stride: u32, crop: RECT, limit: (u32, u32)) -> Option<Picture> {
-    let columns = crop.left as usize..crop.right as usize;
-    let rows = crop.top as usize..crop.bottom as usize;
-    let size = (columns.len() as u32, rows.len() as u32);
-    let lines = pixels.chunks_exact(stride as usize);
-    let part: Vec<u32> = lines
-        .skip(rows.start)
-        .take(rows.len())
-        .flat_map(|line| &line[columns.clone()])
-        .map(|pixel| pixel | OPAQUE)
-        .collect();
-    if part.iter().all(|&pixel| pixel == OPAQUE) {
-        return None;
-    }
-    let (width, height) = fit(size, limit);
-    let pixels = if (width, height) == size {
-        part
-    } else {
-        shrink(&part, size, (width, height))
-    };
-    Some(Picture {
-        width,
-        height,
-        pixels,
-    })
-}
-
-/// Makes an opaque picture smaller. Every new pixel is the exact average of the
-/// area that it covers, so a pixel on an edge counts for both sides in part.
-#[cfg(test)]
-fn shrink(pixels: &[u32], from: (u32, u32), to: (u32, u32)) -> Vec<u32> {
-    let per_area = 1.0 / (f64::from(from.0) * f64::from(from.1));
-    let mut result = Vec::with_capacity(to.0 as usize * to.1 as usize);
-    let mut row = vec![[0u32; 3]; to.0 as usize];
-    let mut sums = vec![[0u64; 3]; to.0 as usize];
-    // An old pixel is `to` units long and a new one `from`, so all is whole.
-    let mut missing = from.1;
-    for line in pixels.chunks_exact(from.0 as usize) {
-        shrink_line(line, &mut row);
-        let share = missing.min(to.1);
-        add(&mut sums, &row, share);
-        missing -= share;
-        if missing == 0 {
-            result.extend(sums.iter().map(|sum| {
-                let [r, g, b] = sum.map(|sum| (sum as f64 * per_area + 0.5) as u32);
-                OPAQUE | r << 16 | g << 8 | b
-            }));
-            let rest = to.1 - share;
-            sums.fill([0; 3]);
-            add(&mut sums, &row, rest);
-            missing = from.1 - rest;
-        }
-    }
-    result
-}
-
-/// Adds up the colours of a line for every pixel of the shorter `row`.
-#[cfg(test)]
-fn shrink_line(line: &[u32], row: &mut [[u32; 3]]) {
-    let (from, to) = (line.len() as u32, row.len() as u32);
-    let mut missing = from;
-    let mut sum = [0; 3];
-    let mut row = row.iter_mut();
-    for &pixel in line {
-        let color = [pixel >> 16 & 0xFF, pixel >> 8 & 0xFF, pixel & 0xFF];
-        let share = missing.min(to);
-        for (sum, color) in sum.iter_mut().zip(color) {
-            *sum += color * share;
-        }
-        missing -= share;
-        if missing == 0 {
-            if let Some(done) = row.next() {
-                *done = sum;
-            }
-            let rest = to - share;
-            sum = color.map(|color| color * rest);
-            missing = from - rest;
-        }
-    }
-}
-
-#[cfg(test)]
-fn add(sums: &mut [[u64; 3]], row: &[[u32; 3]], share: u32) {
-    for (sum, color) in sums.iter_mut().zip(row) {
-        for (sum, &color) in sum.iter_mut().zip(color) {
-            *sum += u64::from(color) * u64::from(share);
-        }
-    }
-}
-
 /// Whether a program only runs others, so its file does not have their icon.
 fn runs_others(program: &str) -> bool {
     let program = program.to_lowercase();
@@ -978,34 +884,6 @@ mod tests {
         assert_eq!(fit((800, 600), (1000, 1000)), (800, 600));
         assert_eq!(fit((100, 1000), (500, 500)), (50, 500));
         assert_eq!(fit((10000, 1), (500, 500)), (500, 1));
-    }
-
-    #[test]
-    fn a_smaller_picture_has_the_average_of_every_area() {
-        // Red and blue halves, with a black border that the crop leaves out.
-        let (red, blue) = (0x00FF_0000, 0x0000_00FF);
-        let mut pixels = [0; 6 * 4];
-        for row in [1, 2] {
-            pixels[row * 6 + 1..][..4].copy_from_slice(&[red, red, blue, blue]);
-        }
-        let shrunk = |limit| cut_out(&pixels, 6, rect(1, 1, 5, 3), limit).unwrap();
-        let full = shrunk((10, 10));
-        assert_eq!((full.width, full.height), (4, 2));
-        assert_eq!(full.pixels[..4], [red, red, blue, blue].map(|p| p | OPAQUE));
-        assert_eq!(shrunk((2, 1)).pixels, [red | OPAQUE, blue | OPAQUE]);
-        assert_eq!(shrunk((1, 1)).pixels, [0xFF80_0080]);
-
-        // From 3 to 2 pixels, the one in the middle counts half for each side.
-        let line = [0x0064_6464, 0x00C8_C8C8, 0x0064_6464];
-        let two = cut_out(&line, 3, rect(0, 0, 3, 1), (2, 1)).unwrap();
-        assert_eq!(two.pixels, [0xFF85_8585; 2]);
-        let column = cut_out(&line, 1, rect(0, 0, 1, 3), (1, 2)).unwrap();
-        assert_eq!(column.pixels, [0xFF85_8585; 2]);
-    }
-
-    #[test]
-    fn a_black_picture_counts_as_none() {
-        assert!(cut_out(&[OPAQUE; 16], 4, rect(0, 0, 4, 4), (2, 2)).is_none());
     }
 
     #[test]
