@@ -464,7 +464,7 @@ impl Overlay {
         let renderer = self
             .renderer
             .insert(Renderer::new(Some(self.window), monitor.size())?);
-        renderer.clear(windows.len());
+        renderer.make_room(windows.len());
 
         let cards: Vec<_> = windows.iter().map(|window| monitor.card(window)).collect();
         let size = monitor.size();

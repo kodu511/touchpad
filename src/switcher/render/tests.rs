@@ -34,7 +34,7 @@ fn set_picture(renderer: &mut Renderer, index: usize, picture: &Picture) {
 /// A renderer with one window, which has a red picture.
 fn red() -> Renderer {
     let mut renderer = Renderer::new(None, SIZE).unwrap();
-    renderer.clear(1);
+    renderer.make_room(1);
     set_picture(&mut renderer, 0, &flat(80, 60, RED));
     renderer
 }
@@ -94,7 +94,7 @@ fn assert_close(color: u32, expected: u32, tolerance: i32) {
 fn a_card_at_its_window_is_an_exact_copy() {
     let mut renderer = Renderer::new(None, SIZE).unwrap();
     let picture = noise(80, 60);
-    renderer.clear(1);
+    renderer.make_room(1);
     set_picture(&mut renderer, 0, &picture);
     let result = draw(&mut renderer, &card(|_| ()));
     for y in 0..SIZE.1 {
@@ -132,7 +132,7 @@ fn corners_opacity_and_shade_change_a_card() {
 #[test]
 fn a_card_without_a_picture_shows_the_icon_on_the_surface() {
     let mut renderer = Renderer::new(None, SIZE).unwrap();
-    renderer.clear(2);
+    renderer.make_room(2);
     renderer.set_icon(0, &flat(16, 16, 0xFF_00_00_FF));
     let result = draw(&mut renderer, &card(|_| ()));
     assert_close(result.at(100, 60), 0xFF_00_00_FF, 1);
@@ -173,7 +173,7 @@ fn the_shadow_and_the_glow_lie_around_the_card() {
 #[test]
 fn no_channel_is_larger_than_the_alpha() {
     let mut renderer = Renderer::new(None, (640, 400)).unwrap();
-    renderer.clear(5);
+    renderer.make_room(5);
     set_picture(&mut renderer, 0, &noise(320, 200));
     renderer.set_icon(1, &noise(48, 48));
     renderer.set_title(0, &noise(100, 20));
@@ -199,7 +199,7 @@ fn no_channel_is_larger_than_the_alpha() {
 #[test]
 fn dots_and_titles_are_drawn_at_their_place() {
     let mut renderer = Renderer::new(None, SIZE).unwrap();
-    renderer.clear(1);
+    renderer.make_room(1);
     renderer.set_title(0, &flat(20, 10, RED));
     let dot = |x, lit| DotView {
         x,
@@ -280,7 +280,7 @@ fn frame_time() {
         .collect();
     let mut scene = Scene::new((w as f32, h as f32), 1.5, cards, false, true);
     let mut renderer = Renderer::new(None, (w, h)).unwrap();
-    renderer.clear(10);
+    renderer.make_room(10);
     for i in 0..10 {
         set_picture(&mut renderer, i, &noise(1100, 688));
         scene.picture_arrived(i);

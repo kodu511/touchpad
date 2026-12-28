@@ -313,7 +313,7 @@ impl Renderer {
     }
 
     /// Makes room for `count` windows, which have no pictures yet.
-    pub fn clear(&mut self, count: usize) {
+    pub fn make_room(&mut self, count: usize) {
         self.windows.resize_with(count, Textures::default);
     }
 
@@ -335,14 +335,18 @@ impl Renderer {
     }
 
     pub fn set_icon(&mut self, index: usize, icon: &Picture) {
-        if let Some(window) = self.windows.get_mut(index) {
-            window.icon = AlphaTexture::new(icon);
+        if let Some(window) = self.windows.get_mut(index)
+            && let Some(icon) = AlphaTexture::new(icon)
+        {
+            window.icon = Some(icon);
         }
     }
 
     pub fn set_title(&mut self, index: usize, title: &Picture) {
-        if let Some(window) = self.windows.get_mut(index) {
-            window.title = AlphaTexture::new(title);
+        if let Some(window) = self.windows.get_mut(index)
+            && let Some(title) = AlphaTexture::new(title)
+        {
+            window.title = Some(title);
         }
     }
 
