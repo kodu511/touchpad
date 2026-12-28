@@ -17,6 +17,7 @@ mod gesture;
 mod keys;
 mod level;
 mod logo;
+mod matrix;
 mod media;
 mod record;
 mod settings;

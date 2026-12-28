@@ -8,6 +8,7 @@ use std::f32::consts::PI;
 
 use crate::canvas::{Canvas, Point, Rect};
 use crate::gesture::{Contact, Corner, Edge, Spot};
+use crate::matrix::adjugate;
 
 pub const EDGES: [Edge; 4] = [Edge::Left, Edge::Right, Edge::Bottom, Edge::Top];
 pub const CORNERS: [Corner; 4] = [
@@ -674,15 +675,8 @@ impl Pad {
             column((to.0 - origin.0, to.1 - origin.1, to.2 - origin.2), 0.0)
         };
         let (a, b, c) = (step(1.0, 0.0), step(0.0, 1.0), column(origin, 1.0));
-        let cross = |u: [f32; 3], v: [f32; 3]| {
-            [
-                u[1] * v[2] - u[2] * v[1],
-                u[2] * v[0] - u[0] * v[2],
-                u[0] * v[1] - u[1] * v[0],
-            ]
-        };
         // Without dividing by the determinant, because the scale cancels out.
-        Matrix([cross(b, c), cross(c, a), cross(a, b)])
+        Matrix(adjugate([a, b, c]))
     }
 }
 
