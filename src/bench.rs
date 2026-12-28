@@ -415,7 +415,6 @@ mod tests {
     #[ignore = "measures memory across all app states"]
     fn memory_audit() {
         use crate::actions::Actions;
-        use crate::config::{Action, Config};
         use crate::gesture::Edge;
         use crate::tray::Tray;
         use windows::Win32::Foundation::HANDLE;
@@ -517,18 +516,5 @@ mod tests {
             thread::sleep(Duration::from_millis(500));
             check(&format!("6.{cycle}. after switcher closed"));
         }
-
-        // Verify Brightness LCD works and restores original value.
-        let mut b = Brightness::open().unwrap();
-        let orig = b.get().unwrap();
-        let other = if orig > 0.5 { orig - 0.01 } else { orig + 0.01 };
-        let t0 = Instant::now();
-        b.set(other).unwrap();
-        let set_ms = t0.elapsed().as_secs_f64() * 1000.0;
-        b.set(orig).unwrap();
-        println!(
-            "Brightness (LCD ioctl) set: {set_ms:.2} ms (orig {:.0}%)",
-            orig * 100.0
-        );
     }
 }

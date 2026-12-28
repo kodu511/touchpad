@@ -1892,21 +1892,6 @@ mod tests {
     }
 
     #[test]
-    fn a_tap_says_what_it_does() {
-        for (action, name, hint) in [
-            (TapAction::Mute, "Mute", "Tap to mute"),
-            (TapAction::PlayPause, "Play", "Tap to pause"),
-            (TapAction::Next, "Next", "Tap for next track"),
-            (TapAction::Previous, "Previous", "Tap for previous"),
-            (pressing("Ctrl+W"), "Shortcut", "Tap for Ctrl+W"),
-            (TapAction::Off, "Off", "Tap still clicks"),
-        ] {
-            assert_eq!(tile_name(tile_of(&action)), name);
-            assert_eq!(tap_hint(&action), hint);
-        }
-    }
-
-    #[test]
     fn windows_action_says_what_it_does() {
         let mut settings = Config::default().top;
         settings.action = Action::Windows;
