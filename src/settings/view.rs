@@ -2653,13 +2653,8 @@ mod tests {
     #[test]
     #[ignore = "writes files"]
     fn preview() {
-        std::fs::create_dir_all("target/preview").unwrap();
         for (name, mut view, scale) in examples() {
-            let canvas = view.draw(scale);
-            let pixels = canvas.pixels().iter();
-            let bytes: Vec<u8> = pixels.flat_map(|p| p.to_le_bytes()).collect();
-            let file = format!("{name}-{}x{}.bgra", canvas.width, canvas.height);
-            std::fs::write(format!("target/preview/{file}"), bytes).unwrap();
+            view.draw(scale).save_preview(name);
         }
     }
 

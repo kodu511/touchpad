@@ -101,17 +101,10 @@ mod tests {
     #[test]
     #[ignore = "writes files"]
     fn preview() {
-        std::fs::create_dir_all("target/preview").unwrap();
         for paused in [false, true] {
             for size in [16, 20, 24, 32, 40, 48, 64, 256] {
                 let name = if paused { "logo-paused" } else { "logo" };
-                let pixels = icon(size, paused);
-                let bytes: Vec<u8> = pixels
-                    .pixels()
-                    .iter()
-                    .flat_map(|p| p.to_le_bytes())
-                    .collect();
-                std::fs::write(format!("target/preview/{name}-{size}x{size}.bgra"), bytes).unwrap();
+                icon(size, paused).save_preview(name);
             }
         }
     }

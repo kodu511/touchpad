@@ -774,7 +774,6 @@ mod tests {
     #[test]
     #[ignore = "writes files"]
     fn preview() {
-        std::fs::create_dir_all("target/preview").unwrap();
         let now = Instant::now();
         let mut state = State {
             pads: Vec::new(),
@@ -793,13 +792,7 @@ mod tests {
         for step in [2, 13, 19, STEPS.len()] {
             state.step = step;
             let canvas = state.picture((1280, 800), 1.0);
-            let bytes: Vec<u8> = canvas
-                .pixels()
-                .iter()
-                .flat_map(|p| p.to_le_bytes())
-                .collect();
-            let name = format!("target/preview/record-{step}-1280x800.bgra");
-            std::fs::write(name, bytes).unwrap();
+            canvas.save_preview(&format!("record-{step}"));
         }
     }
 

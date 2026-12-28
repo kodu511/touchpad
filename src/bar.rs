@@ -423,7 +423,6 @@ mod tests {
     #[test]
     #[ignore = "writes files"]
     fn preview() {
-        std::fs::create_dir_all("target/preview").unwrap();
         let mut pictures = vec![
             ("no-next", draw_no_track(true, 1.0)),
             ("no-previous", draw_no_track(false, 2.0)),
@@ -447,13 +446,7 @@ mod tests {
             pictures.push((name, draw(edge, source, value, scale)));
         }
         for (name, canvas) in pictures {
-            let bytes: Vec<u8> = canvas
-                .pixels()
-                .iter()
-                .flat_map(|p| p.to_le_bytes())
-                .collect();
-            let size = format!("{name}-{}x{}.bgra", canvas.width, canvas.height);
-            std::fs::write(format!("target/preview/{size}"), bytes).unwrap();
+            canvas.save_preview(name);
         }
     }
 }

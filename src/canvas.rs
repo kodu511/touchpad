@@ -351,6 +351,15 @@ impl Canvas {
         }
     }
 
+    /// Writes the pixels to `target/preview` for a person to look at.
+    #[cfg(test)]
+    pub fn save_preview(&self, name: &str) {
+        let bytes: Vec<u8> = self.pixels().iter().flat_map(|p| p.to_le_bytes()).collect();
+        let file = format!("target/preview/{name}-{}x{}.bgra", self.width, self.height);
+        std::fs::create_dir_all("target/preview").unwrap();
+        std::fs::write(file, bytes).unwrap();
+    }
+
     /// The caller destroys the icon.
     pub fn icon(&self) -> HICON {
         let mut icon = HICON::default();
