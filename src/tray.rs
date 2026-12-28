@@ -78,13 +78,9 @@ impl Shared {
             text: text.to_string(),
             kind,
         };
-        post(window, WM_NOTIFY_USER);
+        let window = HWND(window as _);
+        let _ = unsafe { PostMessageW(Some(window), WM_NOTIFY_USER, WPARAM(0), LPARAM(0)) };
     }
-}
-
-fn post(window: isize, message: u32) {
-    let window = HWND(window as _);
-    let _ = unsafe { PostMessageW(Some(window), message, WPARAM(0), LPARAM(0)) };
 }
 
 pub struct Tray {
