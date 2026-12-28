@@ -439,10 +439,6 @@ impl Overlay {
                 .filter(|front| !front.minimized)
                 .map(|front| Early::take(front, monitor.picture_size(front)));
         }
-        self.free_later();
-    }
-
-    fn free_later(&self) {
         unsafe { SetTimer(Some(self.window), FREE_TIMER, FREE_MS, None) };
     }
 
@@ -539,7 +535,7 @@ impl Overlay {
             return;
         };
         while let Ok(loaded) = deck.loader.loaded.try_recv() {
-            let result = match loaded {
+            match loaded {
                 Loaded::Picture(index, picture) => {
                     // The user may have moved far away from the card meanwhile.
                     let wanted = deck.loader.wanted(index);
@@ -548,14 +544,9 @@ impl Overlay {
                         renderer.reduce_picture(index, wanted);
                         deck.scene.picture_arrived(index);
                     }
-                    Ok(())
                 }
                 Loaded::Icon(index, icon) => renderer.set_icon(index, &icon),
                 Loaded::Title(index, title) => renderer.set_title(index, &title),
-            };
-            if let Err(e) = result {
-                eprintln!("A window has no picture in the switcher: {e}");
-                continue;
             }
             // What arrives does not move, so this frame has to be asked for.
             deck.last.get_or_insert_with(Instant::now);

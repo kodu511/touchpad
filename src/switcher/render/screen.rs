@@ -169,7 +169,6 @@ impl Strip {
 
 impl Screen {
     pub fn new(window: Option<HWND>, size: (u32, u32)) -> Result<Self> {
-        let size = (size.0.max(1), size.1.max(1));
         let place = match window {
             Some(window) => Place::Window(Overlay::new(window, size)?),
             None => Place::Memory(vec![0u32; size.0 as usize * size.1 as usize]),
@@ -197,8 +196,7 @@ impl Screen {
         rows: Range<u32>,
         render: &(dyn Fn(&mut [u32], u32) + Sync),
     ) -> Result<()> {
-        let (width, height) = self.size;
-        let rows = rows.start..rows.end.min(height);
+        let width = self.size.0;
         if rows.is_empty() {
             return Ok(());
         }
