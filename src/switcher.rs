@@ -13,6 +13,7 @@ pub use demo::{ARGUMENT, run as run_demo};
 pub use overlay::Switcher;
 
 /// Pixels with the alpha multiplied in, 0xAARRGGBB, rows from top to bottom.
+#[derive(Clone)]
 pub struct Picture {
     pub width: u32,
     pub height: u32,

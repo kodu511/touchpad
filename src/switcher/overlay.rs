@@ -545,8 +545,8 @@ impl Overlay {
                         deck.scene.picture_arrived(index);
                     }
                 }
-                Loaded::Icon(index, icon) => renderer.set_icon(index, &icon),
-                Loaded::Title(index, title) => renderer.set_title(index, &title),
+                Loaded::Icon(index, icon) => renderer.set_icon(index, icon),
+                Loaded::Title(index, title) => renderer.set_title(index, title),
             }
             // What arrives does not move, so this frame has to be asked for.
             deck.last.get_or_insert_with(Instant::now);
