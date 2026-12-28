@@ -75,14 +75,17 @@ unsafe extern "system" fn collect(window: HWND, list: LPARAM) -> BOOL {
 pub fn is_shown(hwnd: HWND) -> bool {
     // Windows cloaks suspended apps and the windows of other desktops.
     unsafe { IsWindowVisible(hwnd) }.as_bool()
-        && dwm_attribute(hwnd, DWMWA_CLOAKED).unwrap_or(0u32) == 0
+        && unsafe { dwm_attribute(hwnd, DWMWA_CLOAKED) }.unwrap_or(0u32) == 0
 }
 
 pub fn ex_style(hwnd: HWND) -> u32 {
     unsafe { GetWindowLongW(hwnd, GWL_EXSTYLE) as u32 }
 }
 
-pub fn dwm_attribute<T: Default>(hwnd: HWND, attribute: DWMWINDOWATTRIBUTE) -> Option<T> {
+/// # Safety
+///
+/// `T` must be the type that Windows documents for the attribute.
+pub unsafe fn dwm_attribute<T: Default>(hwnd: HWND, attribute: DWMWINDOWATTRIBUTE) -> Option<T> {
     let mut value = T::default();
     let size = size_of::<T>() as u32;
     unsafe { DwmGetWindowAttribute(hwnd, attribute, (&raw mut value).cast(), size) }.ok()?;

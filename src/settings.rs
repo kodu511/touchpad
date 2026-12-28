@@ -675,7 +675,7 @@ fn open_menu(window: HWND, button: Id) {
     let lines = if button == Id::More {
         more_lines(size)
     } else {
-        with_state(|s| add_lines(&s.view, size)).unwrap_or_default()
+        add_lines(size)
     };
     let corner = POINT {
         x: ((place.x + MARGIN) * scale) as i32,
@@ -731,12 +731,17 @@ fn more_lines(size: i32) -> Lines {
 
 /// The programs that are open and have no entry, and a line to remove the
 /// selected program.
-fn add_lines(view: &View, size: i32) -> Lines {
+fn add_lines(size: i32) -> Lines {
+    // The state is not borrowed below, because the list of open programs asks
+    // this window for its title too.
+    let state = with_state(|s| (s.view.config.clone(), s.view.selected_name()));
+    let Some((config, selected)) = state else {
+        return Vec::new();
+    };
     let mut lines = Lines::new();
     for program in foreground::open_programs() {
         let (file, product) = (program.name(), program.product());
-        if file.eq_ignore_ascii_case("touchpad.exe")
-            || view.config.has_entry(&file, product.as_deref())
+        if file.eq_ignore_ascii_case("touchpad.exe") || config.has_entry(&file, product.as_deref())
         {
             continue;
         }
@@ -755,7 +760,7 @@ fn add_lines(view: &View, size: i32) -> Lines {
         };
         lines.push((none, None));
     }
-    if let Some(name) = view.selected_name() {
+    if let Some(name) = selected {
         lines.push((Line::Separator, None));
         lines.push((
             Line::item(format!("Remove {name}"), None),

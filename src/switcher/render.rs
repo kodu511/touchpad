@@ -874,7 +874,7 @@ impl CardRow {
         Some(row)
     }
 
-    /// The pixels of `within` whose point is less than `size` from the middle.
+    /// The pixels of `within` whose point is less than `w` and `h` from the middle.
     #[inline(always)]
     fn inside(&self, (w, h): (f32, f32), within: Range<usize>) -> Range<usize> {
         if w <= 0.0 || h <= 0.0 {

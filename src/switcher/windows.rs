@@ -353,7 +353,7 @@ fn title(hwnd: HWND) -> Option<String> {
 
 /// The frame on screen, without the invisible borders.
 fn visible_frame(hwnd: HWND) -> RECT {
-    dwm_attribute(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS).unwrap_or_else(|| {
+    unsafe { dwm_attribute(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS) }.unwrap_or_else(|| {
         let mut rect = RECT::default();
         let _ = unsafe { GetWindowRect(hwnd, &mut rect) };
         rect
