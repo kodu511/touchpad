@@ -255,7 +255,6 @@ fn draw(canvas: &mut Canvas, scale: f32, time: f32) {
             font: fonts::BOLD,
             size: NAME_SIZE * scale,
             align: Align::Left,
-            wrap: false,
         };
         let y = NAME_TOP + NAME_RISE * (1.0 - name);
         for (i, letter) in NAME.char_indices() {

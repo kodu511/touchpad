@@ -348,7 +348,6 @@ fn draw(edge: Edge, source: Source, value: usize, scale: f32) -> Canvas {
         font,
         size: size * scale,
         align: Align::Center,
-        wrap: false,
     };
     // An hour or more in digits is wider than a percentage.
     let size = if video && vertical { 11.0 } else { 13.0 };
@@ -375,7 +374,6 @@ fn draw_no_track(forward: bool, scale: f32) -> Canvas {
         font,
         size: size * scale,
         align: Align::Center,
-        wrap: false,
     };
     let size = |length: f32| (length * scale).round() as i32;
     let mut canvas = Canvas::new(size(LONG_MESSAGE), size(SHORT));

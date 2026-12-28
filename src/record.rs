@@ -665,7 +665,6 @@ impl State {
                 font: w!("Segoe UI"),
                 size: size * scale,
                 align: Align::Center,
-                wrap: false,
             };
             let rect = Rect {
                 y: middle * h - size * scale,

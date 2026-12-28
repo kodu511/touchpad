@@ -283,13 +283,9 @@ impl View {
         }
     }
 
-    /// Call this after a change of the size or the theme.
+    /// Call this after a change of the size or the theme, and to free the memory
+    /// while the window is in the background.
     pub fn restyled(&mut self) {
-        self.cache = None;
-    }
-
-    /// Releases cached canvases when the window is idle in the background.
-    pub fn trim(&mut self) {
         self.cache = None;
     }
 
@@ -483,6 +479,11 @@ impl View {
     /// Looks up the names of the programs again. Programs that stay keep their icons.
     fn refresh(&mut self) {
         let measure = Canvas::new(1, 1);
+        let name_style = Style {
+            font: BOLD,
+            size: 11.5,
+            align: Align::Left,
+        };
         let mut old = std::mem::take(&mut self.entries);
         for app in &self.config.apps {
             let name = display_name(app);
@@ -491,7 +492,7 @@ impl View {
             let entry = match old.iter().position(same) {
                 Some(i) => old.swap_remove(i),
                 None => {
-                    let name_width = measure.text_width(&name, name_style(1.0));
+                    let name_width = measure.text_width(&name, name_style);
                     Entry {
                         program: app.program.clone(),
                         product: app.product.clone(),
@@ -1434,15 +1435,6 @@ pub fn display_name(app: &App) -> String {
     })
 }
 
-fn name_style(scale: f32) -> Style {
-    Style {
-        font: BOLD,
-        size: 11.5 * scale,
-        align: Align::Left,
-        wrap: false,
-    }
-}
-
 /// An icon for a menu: the icon smaller, or the first letter of the name on grey.
 pub fn small_icon(icon: Option<&Canvas>, name: &str, size: i32) -> Canvas {
     let mut canvas = Canvas::new(size, size);
@@ -1462,7 +1454,6 @@ pub fn small_icon(icon: Option<&Canvas>, name: &str, size: i32) -> Canvas {
         font: BOLD,
         size: size as f32 * 0.7,
         align: Align::Center,
-        wrap: false,
     };
     canvas.text(&letter, style, whole, 0xFF_FF_FF_FF);
     canvas
@@ -1625,7 +1616,6 @@ impl Painter {
             font,
             size: size * self.scale,
             align,
-            wrap: false,
         };
         self.canvas.text(text, style, self.scaled(r), color);
     }
@@ -1686,7 +1676,6 @@ impl Painter {
             font: BOLD,
             size: 12.0 * self.scale,
             align: Align::Left,
-            wrap: false,
         };
         // One pixel more, so that rounding does not shorten the text.
         let wide = self.canvas.text_width(text, style) / self.scale + 1.0;

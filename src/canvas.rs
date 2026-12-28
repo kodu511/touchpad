@@ -17,7 +17,7 @@ use windows::core::{HSTRING, PCWSTR, Result};
 /// 32-bit colour with the alpha already multiplied in, as Windows expects.
 const PIXEL_FORMAT: i32 = 0xE200B;
 
-/// The fonts from `add_font`.
+/// The fonts from `add_fonts`.
 static FONTS: AtomicPtr<GpFontCollection> = AtomicPtr::new(null_mut());
 
 /// Pixels from the left and from the top.
@@ -43,8 +43,6 @@ pub struct Style {
     pub font: PCWSTR,
     pub size: f32,
     pub align: Align,
-    /// Whether long text continues on the next line instead of being cut.
-    pub wrap: bool,
 }
 
 /// Colours are 0xAARRGGBB. Drawing errors are ignored, because the worst
@@ -242,7 +240,7 @@ impl Canvas {
         }
     }
 
-    /// Wrapped text starts at the top of `rect`. Other text is centred vertically.
+    /// The text is centred vertically in `rect`, and cut if it is too long.
     pub fn text(&mut self, text: &str, style: Style, rect: Rect, color: u32) {
         // GDI+ leaves this much space on both sides of the text.
         let padding = style.size / 6.0;
@@ -387,11 +385,6 @@ impl OpenFont {
             Align::Center => StringAlignmentCenter,
             Align::Right => StringAlignmentFar,
         };
-        let (flags, line_align) = if style.wrap {
-            (0, StringAlignmentNear)
-        } else {
-            (StringFormatFlagsNoWrap.0, StringAlignmentCenter)
-        };
         let added = FONTS.load(Ordering::Acquire);
         unsafe {
             // Without a match in the added fonts, `family` stays empty.
@@ -402,9 +395,9 @@ impl OpenFont {
                 GdipCreateFontFamilyFromName(style.font, null_mut(), &mut family);
             }
             GdipCreateFont(family, style.size, 0, UnitPixel, &mut face);
-            GdipCreateStringFormat(flags, 0, &mut format);
+            GdipCreateStringFormat(StringFormatFlagsNoWrap.0, 0, &mut format);
             GdipSetStringFormatAlign(format, align);
-            GdipSetStringFormatLineAlign(format, line_align);
+            GdipSetStringFormatLineAlign(format, StringAlignmentCenter);
             GdipSetStringFormatTrimming(format, StringTrimmingEllipsisCharacter);
         }
         Self {
