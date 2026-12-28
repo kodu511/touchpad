@@ -719,8 +719,8 @@ mod tests {
     use std::thread;
 
     use windows::Win32::UI::Input::KeyboardAndMouse::{
-        INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, MOUSEEVENTF_LEFTDOWN,
-        MOUSEEVENTF_LEFTUP, MOUSEINPUT, SendInput,
+        INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEINPUT,
+        SendInput,
     };
 
     use super::*;
@@ -743,7 +743,7 @@ mod tests {
             thread::sleep(Duration::from_millis(1000));
             click();
             thread::sleep(Duration::from_millis(300));
-            press_escape();
+            crate::keys::press(&[VK_ESCAPE]);
         });
         run(Some(path.display().to_string()), None).unwrap();
         sender.join().unwrap();
@@ -816,28 +816,6 @@ mod tests {
                 },
             });
         }
-    }
-
-    fn press_escape() {
-        send(INPUT {
-            r#type: INPUT_KEYBOARD,
-            Anonymous: INPUT_0 {
-                ki: KEYBDINPUT {
-                    wVk: VK_ESCAPE,
-                    ..Default::default()
-                },
-            },
-        });
-        send(INPUT {
-            r#type: INPUT_KEYBOARD,
-            Anonymous: INPUT_0 {
-                ki: KEYBDINPUT {
-                    wVk: VK_ESCAPE,
-                    dwFlags: windows::Win32::UI::Input::KeyboardAndMouse::KEYEVENTF_KEYUP,
-                    ..Default::default()
-                },
-            },
-        });
     }
 
     fn send(input: INPUT) {
