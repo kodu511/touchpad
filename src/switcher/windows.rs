@@ -13,10 +13,10 @@ use windows::Win32::Graphics::Dwm::{
     DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DWMWINDOWATTRIBUTE, DwmGetWindowAttribute,
 };
 use windows::Win32::Graphics::Gdi::{
-    BITMAP, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC,
-    CreateDIBSection, DIB_RGB_COLORS, DeleteDC, GdiFlush, GetDC, GetMonitorInfoW, GetObjectW,
-    HALFTONE, HBITMAP, HDC, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromRect, PatBlt,
-    ReleaseDC, SRCCOPY, SelectObject, SetBrushOrgEx, SetStretchBltMode, StretchBlt, WHITENESS,
+    BITMAP, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS,
+    DeleteDC, GdiFlush, GetDC, GetMonitorInfoW, GetObjectW, HALFTONE, HBITMAP, HDC,
+    MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromRect, PatBlt, ReleaseDC, SRCCOPY,
+    SelectObject, SetBrushOrgEx, SetStretchBltMode, StretchBlt, WHITENESS,
 };
 use windows::Win32::Storage::EnhancedStorage::PKEY_AppUserModel_ID;
 use windows::Win32::Storage::Packaging::Appx::{
@@ -39,7 +39,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{BOOL, HSTRING, Owned, PCWSTR, PWSTR};
 
-use crate::canvas::Canvas;
+use crate::canvas::{Canvas, bitmap_info};
 use crate::foreground::{self, Program};
 
 use super::Picture;
@@ -431,24 +431,17 @@ impl Ddb {
             if screen.is_invalid() {
                 return None;
             }
-            let dc = CreateCompatibleDC(Some(screen));
             let bitmap = CreateCompatibleBitmap(screen, width as i32, height as i32);
+            let ddb = Self {
+                dc: CreateCompatibleDC(Some(screen)),
+                _bitmap: Owned::new(bitmap),
+            };
             ReleaseDC(None, screen);
-            if dc.is_invalid() || bitmap.is_invalid() {
-                if !dc.is_invalid() {
-                    let _ = DeleteDC(dc);
-                }
-                if !bitmap.is_invalid() {
-                    let _ = Owned::new(bitmap);
-                }
+            if ddb.dc.is_invalid() || ddb._bitmap.is_invalid() {
                 return None;
             }
-            let bitmap = Owned::new(bitmap);
-            SelectObject(dc, (*bitmap).into());
-            Some(Self {
-                dc,
-                _bitmap: bitmap,
-            })
+            SelectObject(ddb.dc, (*ddb._bitmap).into());
+            Some(ddb)
         }
     }
 }
@@ -460,34 +453,36 @@ impl Drop for Ddb {
 }
 
 /// A bitmap in memory that Windows can draw on.
-struct Dib {
-    dc: HDC,
+pub(super) struct Dib {
+    pub(super) dc: HDC,
     /// Freed after `drop` has deleted the DC that uses it.
     _bitmap: Owned<HBITMAP>,
-    pixels: *mut u32,
+    pub(super) pixels: *mut u32,
     len: usize,
 }
 
+// Safety: Windows lets any thread use these, one at a time.
+unsafe impl Send for Dib {}
+
 impl Dib {
-    fn new(width: u32, height: u32) -> Option<Self> {
+    pub(super) fn new(width: u32, height: u32) -> Option<Self> {
         let mut memory = null_mut();
-        let info = bitmap_info(width, height);
+        let info = bitmap_info(width as i32, height as i32);
         unsafe {
             let bitmap =
                 CreateDIBSection(None, &info, DIB_RGB_COLORS, &mut memory, None, 0).ok()?;
-            let bitmap = Owned::new(bitmap);
-            let dc = CreateCompatibleDC(None);
-            // Windows runs out of these when a program leaks them.
-            if memory.is_null() || dc.is_invalid() {
-                return None;
-            }
-            SelectObject(dc, (*bitmap).into());
-            Some(Self {
-                dc,
-                _bitmap: bitmap,
+            let dib = Self {
+                dc: CreateCompatibleDC(None),
+                _bitmap: Owned::new(bitmap),
                 pixels: memory.cast(),
                 len: width as usize * height as usize,
-            })
+            };
+            // Windows runs out of these when a program leaks them.
+            if dib.pixels.is_null() || dib.dc.is_invalid() {
+                return None;
+            }
+            SelectObject(dib.dc, (*dib._bitmap).into());
+            Some(dib)
         }
     }
 
@@ -503,21 +498,6 @@ impl Dib {
 impl Drop for Dib {
     fn drop(&mut self) {
         let _ = unsafe { DeleteDC(self.dc) };
-    }
-}
-
-fn bitmap_info(width: u32, height: u32) -> BITMAPINFO {
-    BITMAPINFO {
-        bmiHeader: BITMAPINFOHEADER {
-            biSize: size_of::<BITMAPINFOHEADER>() as u32,
-            biWidth: width as i32,
-            // Negative, so the first row is the top one.
-            biHeight: -(height as i32),
-            biPlanes: 1,
-            biBitCount: 32,
-            ..Default::default()
-        },
-        ..Default::default()
     }
 }
 
@@ -546,13 +526,6 @@ fn fit((width, height): (u32, u32), limit: (u32, u32)) -> (u32, u32) {
 fn runs_others(program: &str) -> bool {
     let program = program.to_lowercase();
     program.starts_with("java") || program.starts_with("python")
-}
-
-fn bitmap_size(bitmap: HBITMAP) -> (u32, u32) {
-    let mut info = BITMAP::default();
-    let size = size_of::<BITMAP>() as i32;
-    unsafe { GetObjectW(bitmap.into(), size, Some((&raw mut info).cast())) };
-    (info.bmWidth as u32, info.bmHeight as u32)
 }
 
 /// Sends a message to a window. `None` if the program does not answer in time.
@@ -593,7 +566,10 @@ fn icon_width(icon: HICON) -> u32 {
         let _color = Owned::new(info.hbmColor);
         Owned::new(info.hbmMask)
     };
-    bitmap_size(*mask).0
+    let mut bitmap = BITMAP::default();
+    let size = size_of::<BITMAP>() as i32;
+    unsafe { GetObjectW((*mask).into(), size, Some((&raw mut bitmap).cast())) };
+    bitmap.bmWidth as u32
 }
 
 /// The icon of an app from the Store. Its program file often has only a small one.
@@ -705,7 +681,7 @@ fn logo_variant(end: &str) -> Option<(u32, bool)> {
 }
 
 /// The first icon in a program file.
-fn file_icon(path: &Path, size: u32) -> Option<Picture> {
+pub fn file_icon(path: &Path, size: u32) -> Option<Picture> {
     let mut name = [0; 260];
     let path: Vec<u16> = path.as_os_str().encode_wide().collect();
     // The rest stays zero, which ends the name.

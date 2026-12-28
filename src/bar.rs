@@ -13,8 +13,9 @@ use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{Result, w};
 
-use crate::canvas::{Align, Canvas, Rect, Style};
+use crate::canvas::{Align, Canvas, Style, rect};
 use crate::gesture::Edge;
+use crate::switcher::create_window;
 
 /// How long the bar stays after the finger lifts.
 const LINGER_MS: u32 = 1000;
@@ -69,7 +70,7 @@ impl Bar {
     pub fn spawn() -> Self {
         let (sender, receiver) = mpsc::channel();
         thread::spawn(move || {
-            match create_window() {
+            match create_window(w!("TouchpadLevelBar"), Some(on_message)) {
                 Ok(window) => sender.send(window.0 as isize).unwrap(),
                 Err(e) => {
                     eprintln!("The level bar is not available: {e}");
@@ -156,32 +157,6 @@ thread_local! {
             shown: None,
         })
     };
-}
-
-fn create_window() -> Result<HWND> {
-    let class = WNDCLASSW {
-        lpfnWndProc: Some(on_message),
-        lpszClassName: w!("TouchpadLevelBar"),
-        ..Default::default()
-    };
-    unsafe {
-        RegisterClassW(&class);
-        CreateWindowExW(
-            // Never takes focus or clicks, and stays out of Alt+Tab.
-            WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
-            class.lpszClassName,
-            None,
-            WS_POPUP,
-            0,
-            0,
-            0,
-            0,
-            None,
-            None,
-            None,
-            None,
-        )
-    }
 }
 
 extern "system" fn on_message(
@@ -307,12 +282,7 @@ fn draw(edge: Edge, source: Source, value: usize, scale: f32) -> Canvas {
         (long, SHORT)
     };
     let mut canvas = Canvas::new((w * scale).round() as i32, (h * scale).round() as i32);
-    let rect = |x: f32, y: f32, w: f32, h: f32| Rect {
-        x: x * scale,
-        y: y * scale,
-        w: w * scale,
-        h: h * scale,
-    };
+    let rect = |x, y, w, h| rect(x, y, w, h).times(scale);
 
     canvas.fill(rect(0.0, 0.0, w, h), 12.0 * scale, BACKGROUND);
     let (number, icon, track, fill) = if vertical {
@@ -364,12 +334,7 @@ fn draw_no_track(forward: bool, scale: f32) -> Canvas {
     } else {
         ("No previous track", "\u{E892}")
     };
-    let rect = |x: f32, w: f32| Rect {
-        x: x * scale,
-        y: 0.0,
-        w: w * scale,
-        h: SHORT * scale,
-    };
+    let rect = |x, w| rect(x, 0.0, w, SHORT).times(scale);
     let style = |font, size: f32| Style {
         font,
         size: size * scale,

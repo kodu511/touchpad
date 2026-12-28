@@ -31,6 +31,37 @@ pub struct Rect {
     pub h: f32,
 }
 
+pub const fn rect(x: f32, y: f32, w: f32, h: f32) -> Rect {
+    Rect { x, y, w, h }
+}
+
+impl Rect {
+    pub fn times(self, scale: f32) -> Self {
+        rect(
+            self.x * scale,
+            self.y * scale,
+            self.w * scale,
+            self.h * scale,
+        )
+    }
+}
+
+/// Describes a bitmap with 32 bits for each pixel.
+pub fn bitmap_info(width: i32, height: i32) -> BITMAPINFO {
+    BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: width,
+            // Negative means the first row is at the top.
+            biHeight: -height,
+            biPlanes: 1,
+            biBitCount: 32,
+            ..Default::default()
+        },
+        ..Default::default()
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Align {
     Left,
@@ -62,18 +93,7 @@ impl Canvas {
     pub fn new(width: i32, height: i32) -> Self {
         start();
         let len = (width * height) as usize;
-        let info = BITMAPINFO {
-            bmiHeader: BITMAPINFOHEADER {
-                biSize: size_of::<BITMAPINFOHEADER>() as u32,
-                biWidth: width,
-                // Negative means the first row is at the top.
-                biHeight: -height,
-                biPlanes: 1,
-                biBitCount: 32,
-                ..Default::default()
-            },
-            ..Default::default()
-        };
+        let info = bitmap_info(width, height);
         let (mut memory, mut bitmap, mut graphics) = (null_mut(), null_mut(), null_mut());
         let dib = unsafe {
             let dib = CreateDIBSection(None, &info, DIB_RGB_COLORS, &mut memory, None, 0)
@@ -102,6 +122,15 @@ impl Canvas {
             bitmap,
             graphics,
         }
+    }
+
+    /// A canvas with these pixels. It stays empty if their number is wrong.
+    pub fn from_pixels(width: i32, height: i32, pixels: &[u32]) -> Self {
+        let mut canvas = Self::new(width, height);
+        if canvas.pixels().len() == pixels.len() {
+            canvas.pixels_mut().copy_from_slice(pixels);
+        }
+        canvas
     }
 
     /// A square with the picture from a file, scaled with smoothing. `None` if
@@ -330,18 +359,7 @@ impl Canvas {
 
     /// A copy as a bitmap, with transparency, for a menu. The caller deletes it.
     pub fn bitmap(&self) -> Result<HBITMAP> {
-        let info = BITMAPINFO {
-            bmiHeader: BITMAPINFOHEADER {
-                biSize: size_of::<BITMAPINFOHEADER>() as u32,
-                biWidth: self.width,
-                // Negative means the first row is at the top.
-                biHeight: -self.height,
-                biPlanes: 1,
-                biBitCount: 32,
-                ..Default::default()
-            },
-            ..Default::default()
-        };
+        let info = bitmap_info(self.width, self.height);
         let pixels = self.pixels();
         unsafe {
             let mut memory = null_mut();

@@ -3,22 +3,19 @@
 //! copies it to the window itself, so no buffer for the whole screen is needed.
 
 use std::ops::Range;
-use std::ptr::null_mut;
 use std::slice;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use windows::Win32::Foundation::{COLORREF, E_FAIL, HWND};
-use windows::Win32::Graphics::Gdi::{
-    BITMAPINFO, BITMAPINFOHEADER, BitBlt, CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS,
-    DeleteDC, GdiFlush, GetDC, HBITMAP, HDC, ReleaseDC, SRCCOPY, SelectObject,
-};
+use windows::Win32::Graphics::Gdi::{BitBlt, GdiFlush, GetDC, ReleaseDC, SRCCOPY};
 use windows::Win32::UI::WindowsAndMessaging::{LWA_ALPHA, SetLayeredWindowAttributes};
-use windows::core::{Owned, Result};
+use windows::core::Result;
 
 use super::pool::Pool;
 #[cfg(test)]
 use crate::switcher::Picture;
+use crate::switcher::windows::Dib;
 
 /// How many rows a thread draws at a time. A strip this small stays in the cache
 /// of its core until it is copied.
@@ -52,24 +49,7 @@ struct Overlay {
     window: HWND,
     pool: Pool,
     /// One for each thread of the pool.
-    strips: Vec<Mutex<Strip>>,
-}
-
-/// A bitmap in memory that Windows can copy to the window.
-struct Strip {
-    dc: HDC,
-    /// Freed after `Drop` deletes `dc`.
-    _bitmap: Owned<HBITMAP>,
-    pixels: *mut u32,
-}
-
-// Safety: Windows lets any thread use these, one at a time.
-unsafe impl Send for Strip {}
-
-impl Drop for Strip {
-    fn drop(&mut self) {
-        let _ = unsafe { DeleteDC(self.dc) };
-    }
+    strips: Vec<Mutex<Dib>>,
 }
 
 impl Overlay {
@@ -94,45 +74,14 @@ impl Overlay {
     }
 }
 
-fn strips(pool: &Pool, width: u32) -> Result<Vec<Mutex<Strip>>> {
-    let strip = |_| create_dib(width, STRIP_ROWS).map(Mutex::new);
-    (0..pool.size()).map(strip).collect()
+fn strips(pool: &Pool, width: u32) -> Result<Vec<Mutex<Dib>>> {
+    let strip = |_| Dib::new(width, STRIP_ROWS).map(Mutex::new);
+    let strips: Option<_> = (0..pool.size()).map(strip).collect();
+    strips.ok_or(E_FAIL.into())
 }
 
-fn create_dib(width: u32, height: u32) -> Result<Strip> {
-    let info = BITMAPINFO {
-        bmiHeader: BITMAPINFOHEADER {
-            biSize: size_of::<BITMAPINFOHEADER>() as u32,
-            biWidth: width as i32,
-            // Top-down so row 0 is the top scanline.
-            biHeight: -(height as i32),
-            biPlanes: 1,
-            biBitCount: 32,
-            ..Default::default()
-        },
-        ..Default::default()
-    };
-    let mut memory = null_mut();
-    unsafe {
-        let bitmap = CreateDIBSection(None, &info, DIB_RGB_COLORS, &mut memory, None, 0)?;
-        let bitmap = Owned::new(bitmap);
-        let dc = CreateCompatibleDC(None);
-        if memory.is_null() || dc.is_invalid() {
-            if !dc.is_invalid() {
-                let _ = DeleteDC(dc);
-            }
-            return Err(E_FAIL.into());
-        }
-        SelectObject(dc, (*bitmap).into());
-        Ok(Strip {
-            dc,
-            _bitmap: bitmap,
-            pixels: memory.cast(),
-        })
-    }
-}
-
-impl Strip {
+/// A strip is copied to the window.
+impl Dib {
     /// Takes strips until none is left, draws them and copies them to the window.
     fn draw_all(
         &mut self,

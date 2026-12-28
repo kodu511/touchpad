@@ -17,7 +17,7 @@ use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{PCWSTR, Result, w};
 
-use crate::canvas::{Align, Canvas, Rect, Style};
+use crate::canvas::{Align, Canvas, Style, rect};
 use crate::{fonts, logo, settings, theme};
 
 /// Shows this window instead of the app.
@@ -242,12 +242,7 @@ fn progress(time: f32, start: f32, length: f32) -> f32 {
 }
 
 fn draw(canvas: &mut Canvas, scale: f32, time: f32) {
-    let rect = |x: f32, y: f32, w: f32, h: f32| Rect {
-        x: x * scale,
-        y: y * scale,
-        w: w * scale,
-        h: h * scale,
-    };
+    let rect = |x, y, w, h| rect(x, y, w, h).times(scale);
     canvas.fill(rect(0.0, 0.0, WIDTH, HEIGHT), CORNER * scale, BACKGROUND);
     let name = progress(time, NAME_START, NAME_TIME);
     if name > 0.0 {
