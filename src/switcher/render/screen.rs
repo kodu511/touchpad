@@ -181,19 +181,6 @@ impl Screen {
         self.size
     }
 
-    pub fn resize(&mut self, size: (u32, u32)) -> Result<()> {
-        let size = (size.0.max(1), size.1.max(1));
-        if self.size == size {
-            return Ok(());
-        }
-        match &mut self.place {
-            Place::Memory(pixels) => pixels.resize(size.0 as usize * size.1 as usize, 0),
-            Place::Window(overlay) => overlay.strips = strips(&overlay.pool, size.0)?,
-        }
-        self.size = size;
-        Ok(())
-    }
-
     /// Waits for the next DWM composition refresh.
     pub fn wait(&self) {
         if matches!(self.place, Place::Window(_)) {

@@ -50,7 +50,7 @@ pub struct Switcher {
 }
 
 impl Switcher {
-    /// Starts the thread. It makes nothing for the GPU yet.
+    /// Starts the thread. It draws nothing yet.
     pub fn spawn() -> Self {
         Self::spawn_at(None)
     }
@@ -73,7 +73,8 @@ impl Switcher {
         }
     }
 
-    /// A finger landed where a slide could open the deck, so the GPU parts get ready.
+    /// A finger landed where a slide could open the deck, so the first picture
+    /// gets ready.
     pub fn prepare(&self) {
         self.send(Command::Prepare);
     }
@@ -275,7 +276,6 @@ struct Overlay {
     /// A point on the only screen to use, for the demo.
     fixed: Option<(i32, i32)>,
     renderer: Option<Renderer>,
-    size: (u32, u32),
     early: Option<Early>,
     deck: Option<Deck>,
 }
@@ -287,7 +287,6 @@ impl Overlay {
             commands,
             fixed,
             renderer: None,
-            size: (0, 0),
             early: None,
             deck: None,
         }
@@ -312,8 +311,6 @@ impl Overlay {
                 && let Err(e) = self.draw()
             {
                 eprintln!("The window switcher could not draw: {e}");
-                // The GPU may be gone, for example after a driver update.
-                self.renderer = None;
                 self.close();
             }
         }
@@ -343,7 +340,6 @@ impl Overlay {
     fn on_window_message(&mut self, message: &MSG) {
         if message.message == WM_TIMER && message.wParam.0 == FREE_TIMER {
             if self.deck.is_none() {
-                self.renderer = None;
                 self.early = None;
             }
             let _ = unsafe { KillTimer(Some(self.window), FREE_TIMER) };
@@ -364,7 +360,6 @@ impl Overlay {
             Command::Begin => {
                 if let Err(e) = self.begin() {
                     eprintln!("The window switcher could not open: {e}");
-                    self.renderer = None;
                     self.close();
                 }
             }
@@ -451,17 +446,6 @@ impl Overlay {
         unsafe { SetTimer(Some(self.window), FREE_TIMER, FREE_MS, None) };
     }
 
-    fn make_renderer(&mut self, monitor: Monitor) -> Result<()> {
-        let size = monitor.size();
-        match &mut self.renderer {
-            Some(_) if self.size == size => {}
-            Some(renderer) => renderer.resize(size)?,
-            None => self.renderer = Some(Renderer::new(Some(self.window), size)?),
-        }
-        self.size = size;
-        Ok(())
-    }
-
     fn begin(&mut self) -> Result<()> {
         let begun = Instant::now();
         // The last deck can still be closing. It must not stand still on the
@@ -481,10 +465,9 @@ impl Overlay {
         }
         let from_front = front.is_some();
         let monitor = Monitor::find(self.fixed, from_front.then(|| &windows[0]))?;
-        self.make_renderer(monitor)?;
-        let Some(renderer) = &mut self.renderer else {
-            return Ok(());
-        };
+        let renderer = self
+            .renderer
+            .insert(Renderer::new(Some(self.window), monitor.size())?);
         renderer.clear(windows.len());
 
         let cards: Vec<_> = windows.iter().map(|window| monitor.card(window)).collect();

@@ -329,16 +329,8 @@ impl Renderer {
         })
     }
 
-    /// Changes the size of the overlay, for another monitor.
-    pub fn resize(&mut self, size: (u32, u32)) -> Result<()> {
-        self.last = None;
-        self.screen.resize(size)
-    }
-
-    /// Forgets all windows and makes room for `count` new ones.
+    /// Makes room for `count` windows, which have no pictures yet.
     pub fn clear(&mut self, count: usize) {
-        self.windows.clear();
-        self.windows.shrink_to_fit();
         self.windows.resize_with(count, Textures::default);
     }
 

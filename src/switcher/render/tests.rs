@@ -254,18 +254,9 @@ fn bad_input_is_ignored() {
 }
 
 #[test]
-fn a_new_size_and_cleared_windows_work() {
+fn nothing_of_the_last_frame_stays() {
     let mut renderer = red();
-    renderer.resize((150, 100)).unwrap();
-    let result = draw(&mut renderer, &card(|_| ()));
-    assert_eq!((result.width, result.height), (150, 100));
-    assert_close(result.at(100, 60), RED, 1);
-
-    renderer.clear(1);
-    let result = draw(&mut renderer, &card(|_| ()));
-    assert_close(result.at(100, 60), 0xFF_36_3B_40, 2);
-
-    // Nothing of the last frame stays.
+    draw(&mut renderer, &card(|_| ()));
     let empty = draw(&mut renderer, &Frame::default());
     assert!(empty.pixels.iter().all(|&p| p == 0));
 }
