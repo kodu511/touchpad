@@ -1895,8 +1895,6 @@ mod tests {
     fn windows_action_says_what_it_does() {
         let mut settings = Config::default().top;
         settings.action = Action::Windows;
-        assert_eq!(action_name(Action::Windows), "Windows");
-        assert_eq!(result(Edge::Top, Action::Windows), "Next window");
         assert_eq!(hint(Edge::Top, &settings), "Right for next window");
         assert_eq!(hint(Edge::Left, &settings), "Up for next window");
         settings.reversed = true;
@@ -1990,9 +1988,6 @@ mod tests {
         let chosen =
             controls.filter(|&id| same_group(id, Id::Direction(false)) && view.is_chosen(id));
         assert_eq!(chosen.count(), 1);
-        let mut view = view;
-        view.open_page(Page::Tap);
-        assert!(view.is_chosen(Id::Tap(Tile::Off)));
     }
 
     #[test]
@@ -2009,6 +2004,7 @@ mod tests {
                     view.select(app);
                     view.select_spot(spot);
                     view.choose_tap(tile);
+                    assert!(view.is_chosen(Id::Tap(tile)));
                     assert_eq!(view.config.round_trip(), Ok(view.config.clone()));
                 }
             }

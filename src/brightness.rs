@@ -347,7 +347,5 @@ mod tests {
         assert_eq!(lcd.nearest(12), 10);
         assert_eq!(lcd.nearest(20), 25);
         assert_eq!(lcd.nearest(88), 100);
-        // Prevent closing null handle in unit test.
-        std::mem::forget(lcd);
     }
 }
