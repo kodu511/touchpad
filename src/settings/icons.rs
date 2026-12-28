@@ -13,13 +13,9 @@ pub struct Icon {
 #[derive(Clone, Copy)]
 pub enum Stroke {
     Line(&'static [Point]),
-    /// Part of a circle, clockwise from one angle to another in degrees.
-    Arc {
-        center: Point,
-        radius: f32,
-        from: f32,
-        to: f32,
-    },
+    /// Part of a circle, with its center and radius, clockwise from one angle to
+    /// another in degrees.
+    Arc(Point, f32, f32, f32),
     /// A box with round corners, from its top left to its bottom right.
     Rounded(Point, Point, f32),
 }
@@ -29,12 +25,7 @@ impl Stroke {
     pub fn points(&self) -> Vec<Point> {
         match *self {
             Line(points) => points.to_vec(),
-            Arc {
-                center,
-                radius,
-                from,
-                to,
-            } => arc(center, radius, from, to),
+            Arc(center, radius, from, to) => arc(center, radius, from, to),
             Rounded((left, top), (right, bottom), r) => {
                 let mut points = arc((right - r, top + r), r, -90.0, 0.0);
                 points.extend(arc((right - r, bottom - r), r, 0.0, 90.0));
@@ -75,30 +66,22 @@ const fn arrow(strokes: &'static [Stroke]) -> Icon {
 }
 
 const fn circle(center: Point, radius: f32) -> Stroke {
-    part(center, radius, 0.0, 360.0)
+    Arc(center, radius, 0.0, 360.0)
 }
 
-const fn part(center: Point, radius: f32, from: f32, to: f32) -> Stroke {
-    Arc {
-        center,
-        radius,
-        from,
-        to,
-    }
-}
-
+const SPEAKER: Stroke = Line(&[
+    (4.0, 9.0),
+    (4.0, 15.0),
+    (8.0, 15.0),
+    (13.0, 19.0),
+    (13.0, 5.0),
+    (8.0, 9.0),
+    (4.0, 9.0),
+]);
 pub const VOLUME: Icon = icon(&[
-    Line(&[
-        (4.0, 9.0),
-        (4.0, 15.0),
-        (8.0, 15.0),
-        (13.0, 19.0),
-        (13.0, 5.0),
-        (8.0, 9.0),
-        (4.0, 9.0),
-    ]),
-    part((13.85, 12.0), 4.0, -48.6, 48.6),
-    part((13.2, 12.0), 8.0, -43.4, 43.4),
+    SPEAKER,
+    Arc((13.85, 12.0), 4.0, -48.6, 48.6),
+    Arc((13.2, 12.0), 8.0, -43.4, 43.4),
 ]);
 pub const BRIGHTNESS: Icon = icon(&[
     circle((12.0, 12.0), 4.0),
@@ -138,28 +121,20 @@ pub const WINDOWS: Icon = icon(&[
     Rounded((2.0, 7.5), (17.0, 20.5), 2.0),
     Line(&[(2.0, 11.5), (17.0, 11.5)]),
     Line(&[(7.0, 7.5), (7.0, 5.5)]),
-    part((9.0, 5.5), 2.0, 180.0, 270.0),
+    Arc((9.0, 5.5), 2.0, 180.0, 270.0),
     Line(&[(9.0, 3.5), (20.0, 3.5)]),
-    part((20.0, 5.5), 2.0, -90.0, 0.0),
+    Arc((20.0, 5.5), 2.0, -90.0, 0.0),
     Line(&[(22.0, 5.5), (22.0, 14.5)]),
-    part((20.0, 14.5), 2.0, 0.0, 90.0),
+    Arc((20.0, 14.5), 2.0, 0.0, 90.0),
     Line(&[(20.0, 16.5), (17.0, 16.5)]),
 ]);
 pub const OFF: Icon = icon(&[
     Line(&[(12.0, 3.0), (12.0, 12.0)]),
-    part((12.0, 12.6), 8.0, -44.5, 224.5),
+    Arc((12.0, 12.6), 8.0, -44.5, 224.5),
 ]);
 
 pub const MUTE: Icon = icon(&[
-    Line(&[
-        (4.0, 9.0),
-        (4.0, 15.0),
-        (8.0, 15.0),
-        (13.0, 19.0),
-        (13.0, 5.0),
-        (8.0, 9.0),
-        (4.0, 9.0),
-    ]),
+    SPEAKER,
     Line(&[(16.5, 9.0), (22.5, 15.0)]),
     Line(&[(22.5, 9.0), (16.5, 15.0)]),
 ]);
