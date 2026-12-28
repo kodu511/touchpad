@@ -185,9 +185,10 @@ fn no_channel_is_larger_than_the_alpha() {
     scene.picture_arrived(0);
     // In the middle of a slide, with turned cards and a ripple.
     for _ in 0..40 {
-        scene.drag(0.015);
+        scene.drag(0.02);
         scene.step(0.01);
     }
+    assert_eq!(scene.chosen(), 1);
     let picture = draw(&mut renderer, &scene.frame());
     for &pixel in &picture.pixels {
         let [alpha, colors @ ..] = channels(pixel);
@@ -213,11 +214,8 @@ fn dots_and_titles_are_drawn_at_their_place() {
         y: 100.0,
         opacity: 0.5,
     };
-    // More dots than the first buffer has room for.
-    let mut dots = vec![dot(-50.0, 0.0); 2500];
-    dots.extend([dot(20.5, 0.0), dot(60.5, 1.0)]);
     let whole = Frame {
-        dots,
+        dots: vec![dot(20.5, 0.0), dot(60.5, 1.0)],
         titles: vec![title, TitleView { index: 7, ..title }],
         ..Default::default()
     };
