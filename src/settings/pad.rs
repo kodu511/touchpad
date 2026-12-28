@@ -383,21 +383,13 @@ impl Pad {
 
     /// The strip at a point in the window. Thin strips are easier to hit.
     pub fn hit(&self, point: Point, widths: &Widths) -> Option<Edge> {
-        let (w, h) = (self.width, self.height);
-        EDGES.into_iter().find(|&edge| {
-            let deep = widths[edge as usize].unwrap_or(0.0).max(8.0);
-            let corners = match edge {
-                Edge::Left => [(0.0, 0.0), (deep, 0.0), (deep, h), (0.0, h)],
-                Edge::Right => [(w - deep, 0.0), (w, 0.0), (w, h), (w - deep, h)],
-                Edge::Bottom => [(0.0, h - deep), (w, h - deep), (w, h), (0.0, h)],
-                Edge::Top => [(0.0, 0.0), (w, 0.0), (w, deep), (0.0, deep)],
-            }
-            .map(|(x, y)| self.project(x, y, 0.0));
-            (0..4).all(|i| {
-                let (a, b) = (corners[i], corners[(i + 1) % 4]);
-                (b.0 - a.0) * (point.1 - a.1) >= (b.1 - a.1) * (point.0 - a.0)
-            })
-        })
+        let distances = self.distances(self.to_pad(1.0, 0.0).apply(point));
+        if distances.iter().any(|&distance| distance < 0.0) {
+            return None;
+        }
+        EDGES
+            .into_iter()
+            .find(|&edge| distances[edge as usize] <= widths[edge as usize].unwrap_or(0.0).max(8.0))
     }
 
     /// The line to the label of a strip starts in its middle.
