@@ -9,14 +9,12 @@ use std::time::{Duration, Instant};
 use std::{fs, slice, thread};
 
 use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
-use windows::Win32::Graphics::Dwm::{
-    DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DWMWINDOWATTRIBUTE, DwmGetWindowAttribute,
-};
+use windows::Win32::Graphics::Dwm::DWMWA_EXTENDED_FRAME_BOUNDS;
 use windows::Win32::Graphics::Gdi::{
     BITMAP, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS,
-    DeleteDC, GdiFlush, GetDC, GetMonitorInfoW, GetObjectW, HALFTONE, HBITMAP, HDC,
-    MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromRect, PatBlt, ReleaseDC, SRCCOPY,
-    SelectObject, SetBrushOrgEx, SetStretchBltMode, StretchBlt, WHITENESS,
+    DeleteDC, GdiFlush, GetDC, GetObjectW, HALFTONE, HBITMAP, HDC, MONITOR_DEFAULTTONEAREST,
+    MonitorFromRect, PatBlt, ReleaseDC, SRCCOPY, SelectObject, SetBrushOrgEx, SetStretchBltMode,
+    StretchBlt, WHITENESS,
 };
 use windows::Win32::Storage::EnhancedStorage::PKEY_AppUserModel_ID;
 use windows::Win32::Storage::Packaging::Appx::{
@@ -29,18 +27,19 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::Shell::PropertiesSystem::{IPropertyStore, SHGetPropertyStoreForWindow};
 use windows::Win32::UI::WindowsAndMessaging::{
     DI_MASK, DI_NORMAL, DrawIconEx, EnumChildWindows, EnumWindows, GA_ROOT, GA_ROOTOWNER,
-    GCLP_HICON, GW_OWNER, GWL_EXSTYLE, GetAncestor, GetClassLongPtrW, GetForegroundWindow,
-    GetIconInfo, GetLastActivePopup, GetShellWindow, GetWindow, GetWindowDisplayAffinity,
-    GetWindowLongW, GetWindowPlacement, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
-    GetWindowThreadProcessId, HICON, ICON_BIG, ICON_SMALL2, ICONINFO, IsIconic, IsWindow,
-    IsWindowVisible, PrivateExtractIconsW, SMTO_ABORTIFHUNG, SW_RESTORE, SendMessageTimeoutW,
-    SetForegroundWindow, ShowWindowAsync, WDA_NONE, WINDOW_EX_STYLE, WINDOWPLACEMENT, WM_GETICON,
-    WM_NULL, WPF_RESTORETOMAXIMIZED, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    GCLP_HICON, GW_OWNER, GetAncestor, GetClassLongPtrW, GetForegroundWindow, GetIconInfo,
+    GetLastActivePopup, GetShellWindow, GetWindow, GetWindowDisplayAffinity, GetWindowPlacement,
+    GetWindowRect, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, HICON, ICON_BIG,
+    ICON_SMALL2, ICONINFO, IsIconic, IsWindow, PrivateExtractIconsW, SMTO_ABORTIFHUNG, SW_RESTORE,
+    SendMessageTimeoutW, SetForegroundWindow, ShowWindowAsync, WDA_NONE, WINDOW_EX_STYLE,
+    WINDOWPLACEMENT, WM_GETICON, WM_NULL, WPF_RESTORETOMAXIMIZED, WS_EX_APPWINDOW,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
 };
 use windows::core::{BOOL, HSTRING, Owned, PCWSTR, PWSTR};
 
 use crate::canvas::{Canvas, bitmap_info};
-use crate::foreground::{self, Program};
+use crate::display;
+use crate::foreground::{self, Program, dwm_attribute, ex_style, is_shown};
 
 use super::Picture;
 
@@ -344,30 +343,12 @@ fn last_popup(hwnd: HWND) -> HWND {
     unsafe { GetLastActivePopup(GetAncestor(hwnd, GA_ROOTOWNER)) }
 }
 
-/// Whether a window is visible on this virtual desktop, or minimized.
-fn is_shown(hwnd: HWND) -> bool {
-    // Windows cloaks suspended apps and the windows of other desktops.
-    unsafe { IsWindowVisible(hwnd) }.as_bool()
-        && dwm_attribute(hwnd, DWMWA_CLOAKED).unwrap_or(0u32) == 0
-}
-
-fn ex_style(hwnd: HWND) -> u32 {
-    unsafe { GetWindowLongW(hwnd, GWL_EXSTYLE) as u32 }
-}
-
 /// The title. Windows keeps a copy of it, so this never waits for the program.
 fn title(hwnd: HWND) -> Option<String> {
     let length = unsafe { GetWindowTextLengthW(hwnd) };
     let mut text = vec![0u16; length as usize + 1];
     let length = unsafe { GetWindowTextW(hwnd, &mut text) };
     (length > 0).then(|| String::from_utf16_lossy(&text[..length as usize]))
-}
-
-fn dwm_attribute<T: Default>(hwnd: HWND, attribute: DWMWINDOWATTRIBUTE) -> Option<T> {
-    let mut value = T::default();
-    let size = size_of::<T>() as u32;
-    unsafe { DwmGetWindowAttribute(hwnd, attribute, (&raw mut value).cast(), size) }.ok()?;
-    Some(value)
 }
 
 /// The frame on screen, without the invisible borders.
@@ -389,14 +370,8 @@ fn frame_after_restore(hwnd: HWND) -> RECT {
         return visible_frame(hwnd);
     }
     let normal = placement.rcNormalPosition;
-    let mut screen = MONITORINFO {
-        cbSize: size_of::<MONITORINFO>() as u32,
-        ..Default::default()
-    };
-    unsafe {
-        let monitor = MonitorFromRect(&normal, MONITOR_DEFAULTTONEAREST);
-        let _ = GetMonitorInfoW(monitor, &mut screen);
-    }
+    let monitor = unsafe { MonitorFromRect(&normal, MONITOR_DEFAULTTONEAREST) };
+    let screen = display::info(monitor).unwrap_or_default();
     if placement.flags.contains(WPF_RESTORETOMAXIMIZED) {
         screen.rcWork
     } else {

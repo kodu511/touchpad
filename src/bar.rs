@@ -6,14 +6,12 @@ use std::sync::mpsc;
 use std::thread;
 
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
-use windows::Win32::Graphics::Gdi::{
-    GetMonitorInfoW, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint,
-};
-use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
+use windows::Win32::Graphics::Gdi::{MONITOR_DEFAULTTOPRIMARY, MonitorFromPoint};
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{Result, w};
 
 use crate::canvas::{Align, Canvas, Style, rect};
+use crate::display;
 use crate::gesture::Edge;
 use crate::switcher::create_window;
 
@@ -245,19 +243,12 @@ fn show(window: HWND, edge: Edge, source: Source, value: usize) -> Result<()> {
 
 /// Returns the area without the taskbar, and the scaling.
 fn screen() -> Result<(RECT, f32)> {
-    let mut info = MONITORINFO {
-        cbSize: size_of::<MONITORINFO>() as u32,
-        ..Default::default()
-    };
-    let (mut dpi, mut unused) = (96, 96);
-    unsafe {
-        let mut cursor = POINT::default();
+    let mut cursor = POINT::default();
+    let monitor = unsafe {
         GetCursorPos(&mut cursor)?;
-        let monitor = MonitorFromPoint(cursor, MONITOR_DEFAULTTOPRIMARY);
-        GetMonitorInfoW(monitor, &mut info).ok()?;
-        GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi, &mut unused)?;
-    }
-    Ok((info.rcWork, dpi as f32 / 96.0))
+        MonitorFromPoint(cursor, MONITOR_DEFAULTTOPRIMARY)
+    };
+    Ok((display::info(monitor)?.rcWork, display::scale(monitor)?))
 }
 
 fn draw(edge: Edge, source: Source, value: usize, scale: f32) -> Canvas {

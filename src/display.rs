@@ -1,4 +1,5 @@
-//! Finds out whether the laptop's own screen is on.
+//! Finds out whether the laptop's own screen is on, and the area and scaling of
+//! a screen.
 
 use windows::Win32::Devices::Display::{
     DISPLAYCONFIG_MODE_INFO, DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DISPLAYPORT_EMBEDDED,
@@ -7,6 +8,26 @@ use windows::Win32::Devices::Display::{
     GetDisplayConfigBufferSizes, QDC_ONLY_ACTIVE_PATHS, QueryDisplayConfig,
 };
 use windows::Win32::Foundation::ERROR_SUCCESS;
+use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, HMONITOR, MONITORINFO};
+use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
+use windows::core::Result;
+
+/// The whole area of a screen, and the area without the taskbar.
+pub fn info(monitor: HMONITOR) -> Result<MONITORINFO> {
+    let mut info = MONITORINFO {
+        cbSize: size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    unsafe { GetMonitorInfoW(monitor, &mut info) }.ok()?;
+    Ok(info)
+}
+
+/// The scaling of a screen, which is 1 at 100%.
+pub fn scale(monitor: HMONITOR) -> Result<f32> {
+    let (mut dpi, mut unused) = (96, 96);
+    unsafe { GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi, &mut unused)? };
+    Ok(dpi as f32 / 96.0)
+}
 
 /// Returns true if Windows does not answer, because most laptops use their own
 /// screen most of the time.

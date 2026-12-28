@@ -7,10 +7,8 @@ use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    GetMonitorInfoW, HMONITOR, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint,
-    MonitorFromRect,
+    HMONITOR, MONITOR_DEFAULTTOPRIMARY, MonitorFromPoint, MonitorFromRect,
 };
-use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{PCWSTR, Result, w};
 
@@ -19,7 +17,7 @@ use super::loader::{Loaded, Loader, NO_PICTURE, picture_size};
 use super::render::{Renderer, Texture};
 use super::scene::{Card, Scene, card_size};
 use super::windows::{self as open, Window};
-use crate::theme;
+use crate::{display, theme};
 
 /// Wakes the thread after a command or a picture was sent.
 const WM_WAKE: u32 = WM_APP;
@@ -171,18 +169,9 @@ impl Monitor {
     }
 
     fn read(monitor: HMONITOR) -> Result<Self> {
-        let mut info = MONITORINFO {
-            cbSize: size_of::<MONITORINFO>() as u32,
-            ..Default::default()
-        };
-        let (mut dpi, mut unused) = (96, 96);
-        unsafe {
-            GetMonitorInfoW(monitor, &mut info).ok()?;
-            GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi, &mut unused)?;
-        }
         Ok(Self {
-            area: info.rcMonitor,
-            scale: dpi as f32 / 96.0,
+            area: display::info(monitor)?.rcMonitor,
+            scale: display::scale(monitor)?,
         })
     }
 
