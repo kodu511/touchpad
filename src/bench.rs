@@ -417,37 +417,26 @@ mod tests {
         use crate::actions::Actions;
         use crate::gesture::Edge;
         use crate::tray::Tray;
-        use windows::Win32::Foundation::HANDLE;
+        use windows::Win32::System::ProcessStatus::{
+            K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX2,
+        };
         use windows::Win32::System::Threading::GetCurrentProcess;
 
-        #[repr(C)]
-        #[derive(Default)]
-        struct Counters {
-            cb: u32,
-            page_fault_count: u32,
-            peak_ws: usize,
-            ws: usize,
-            q_peak_paged: usize,
-            q_paged: usize,
-            q_peak_nonpaged: usize,
-            q_nonpaged: usize,
-            pagefile: usize,
-            peak_pagefile: usize,
-            private_usage: usize,
-            private_ws: usize,
-            shared_commit: u64,
-        }
-        unsafe extern "system" {
-            fn K32GetProcessMemoryInfo(p: HANDLE, c: *mut Counters, cb: u32) -> i32;
-        }
         let read = || {
-            let mut c = Counters {
-                cb: size_of::<Counters>() as u32,
+            let size = size_of::<PROCESS_MEMORY_COUNTERS_EX2>() as u32;
+            let mut c = PROCESS_MEMORY_COUNTERS_EX2 {
+                cb: size,
                 ..Default::default()
             };
-            unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut c, c.cb) };
+            let found =
+                unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), (&raw mut c).cast(), size) };
+            assert!(found.as_bool());
             let mb = |b: usize| b as f64 / (1024.0 * 1024.0);
-            (mb(c.private_ws), mb(c.ws), mb(c.private_usage))
+            (
+                mb(c.PrivateWorkingSetSize),
+                mb(c.WorkingSetSize),
+                mb(c.PrivateUsage),
+            )
         };
         let check = |label: &str| {
             let (pws, ws, priv_b) = read();
