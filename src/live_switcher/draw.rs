@@ -2,7 +2,7 @@
 
 use std::mem::size_of;
 
-use windows_live::{
+use ::windows::{
     Win32::{
         Foundation::{HMODULE, HWND, LPARAM, LRESULT, WPARAM},
         Graphics::{
@@ -163,7 +163,7 @@ pub(crate) fn create_device() -> Result<(ID3D11Device, ID3D11DeviceContext)> {
 
 impl Painter {
     pub fn new() -> std::result::Result<Self, String> {
-        let text = |e: windows_live::core::Error| e.to_string();
+        let text = |e: ::windows::core::Error| e.to_string();
         let (device, context) = create_device().map_err(text)?;
         let vertex = compile(s!("corner"), s!("vs_5_0"))?;
         let pixel = |entry| -> std::result::Result<_, String> {

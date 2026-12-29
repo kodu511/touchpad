@@ -2,7 +2,7 @@
 
 use std::{mem::size_of, ptr::null_mut};
 
-use windows_live::{
+use ::windows::{
     Win32::{
         Foundation::{CloseHandle, HWND, LPARAM, RECT, SIZE, WPARAM},
         Graphics::{
@@ -558,7 +558,7 @@ fn program(window: HWND) -> Option<String> {
         let found = QueryFullProcessImageNameW(
             process,
             PROCESS_NAME_WIN32,
-            windows_live::core::PWSTR(path.as_mut_ptr()),
+            ::windows::core::PWSTR(path.as_mut_ptr()),
             &mut length,
         );
         let _ = CloseHandle(process);
@@ -695,11 +695,11 @@ pub fn write(text: &str, size: i32, widest: i32) -> Option<Picture> {
             let before = SelectObject(canvas.drawing.dc, font.into());
             SetTextColor(
                 canvas.drawing.dc,
-                windows_live::Win32::Foundation::COLORREF(0xFFFFFF),
+                ::windows::Win32::Foundation::COLORREF(0xFFFFFF),
             );
             SetBkColor(
                 canvas.drawing.dc,
-                windows_live::Win32::Foundation::COLORREF(0),
+                ::windows::Win32::Foundation::COLORREF(0),
             );
             DrawTextW(canvas.drawing.dc, &mut text, &mut area, flags);
             SelectObject(canvas.drawing.dc, before);

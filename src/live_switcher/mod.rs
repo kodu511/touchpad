@@ -15,7 +15,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use windows_live::Win32::{
+use ::windows::Win32::{
     System::{
         Com::{COINIT_MULTITHREADED, CoInitializeEx},
         WinRT::{RO_INIT_MULTITHREADED, RoInitialize, RoUninitialize},
@@ -357,7 +357,7 @@ fn show(
     previews: &mut Vec<Preview>,
 ) -> Result<(), String> {
     let queued = std::mem::take(pending);
-    let text = |e: ::windows_live::core::Error| e.to_string();
+    let text = |e: ::windows::core::Error| e.to_string();
     let pressed = Instant::now();
     let Desktop {
         windows,

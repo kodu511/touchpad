@@ -1,6 +1,6 @@
 //! Live frames for the window that was in front when the switcher opened.
 
-use windows_live::{
+use ::windows::{
     Graphics::{
         Capture::{Direct3D11CaptureFramePool, GraphicsCaptureItem, GraphicsCaptureSession},
         DirectX::{Direct3D11::IDirect3DDevice, DirectXPixelFormat},
@@ -30,7 +30,7 @@ pub(crate) struct Frame {
     pub width: u32,
     pub height: u32,
     // The pool can reuse the surface once this frame is released.
-    _frame: windows_live::Graphics::Capture::Direct3D11CaptureFrame,
+    _frame: ::windows::Graphics::Capture::Direct3D11CaptureFrame,
 }
 
 pub struct Live {
