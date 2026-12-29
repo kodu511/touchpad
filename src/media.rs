@@ -150,6 +150,11 @@ fn run(commands: &Receiver<Command>, show: impl Fn(f64, f64), no_track: impl Fn(
         };
         match command {
             Ok(Command::Seek(seconds)) => {
+                // A jump that still waits would undo the seek.
+                if let Target::Video(video) = &mut target {
+                    video.jump();
+                    last_seek = newest(last_seek, video.jumped());
+                }
                 if let Err(e) = seek(&mut manager, &mut last_seek, seconds, &show) {
                     let direction = if seconds >= 0 { "forward" } else { "backward" };
                     eprintln!("The player did not seek {direction}: {e}");
@@ -187,6 +192,8 @@ fn run(commands: &Receiver<Command>, show: impl Fn(f64, f64), no_track: impl Fn(
                 // A jump that still waits belongs to the track before.
                 if let Target::Video(video) = &mut target {
                     video.jump();
+                    // A seek in the next track must not build on it.
+                    video.last_jump = None;
                 }
                 // Checked first, because the key can change the answer. The key
                 // is always pressed, in case the player reports it wrongly.
@@ -219,11 +226,7 @@ fn seek(
 ) -> Result<()> {
     let session = player(manager)?;
     let mut timeline = read(&session)?;
-    let track = session.SourceAppUserModelId().ok().map(|id| Track {
-        source: id.to_string_lossy(),
-        start: timeline.start,
-        length: timeline.length,
-    });
+    let track = track(&session, &timeline);
     let now = Instant::now();
     timeline.position = seek_position(
         timeline.position,
@@ -241,6 +244,24 @@ fn seek(
     });
     show(timeline.position, timeline.length);
     Ok(())
+}
+
+/// The jump that a seek builds on. A slide's last jump counts if it came after
+/// the last seek, because the player may not report it yet.
+fn newest(seek: Option<LastSeek>, slide: Option<LastSeek>) -> Option<LastSeek> {
+    match slide {
+        Some(slide) if seek.as_ref().is_none_or(|seek| seek.at < slide.at) => Some(slide),
+        _ => seek,
+    }
+}
+
+/// What a player is playing, as far as a remembered position cares.
+fn track(session: &Session, timeline: &Timeline) -> Option<Track> {
+    session.SourceAppUserModelId().ok().map(|id| Track {
+        source: id.to_string_lossy(),
+        start: timeline.start,
+        length: timeline.length,
+    })
 }
 
 fn seek_position(
@@ -301,6 +322,16 @@ impl Video {
     fn next_jump(&self) -> Duration {
         self.last_jump.map_or(Duration::ZERO, |last| {
             JUMP_INTERVAL.saturating_sub(last.elapsed())
+        })
+    }
+
+    /// Where the slide sent the player last.
+    fn jumped(&self) -> Option<LastSeek> {
+        let at = self.last_jump?;
+        Some(LastSeek {
+            track: track(&self.session, &self.timeline)?,
+            position: self.timeline.position,
+            at,
         })
     }
 
@@ -570,6 +601,35 @@ mod tests {
             ),
             0.0
         );
+    }
+
+    #[test]
+    fn a_seek_starts_where_the_slide_ended() {
+        let track = Track {
+            source: "player.exe".into(),
+            start: 0.0,
+            length: 100.0,
+        };
+        let start = Instant::now();
+        let jump = |position, ms| {
+            Some(LastSeek {
+                track: track.clone(),
+                position,
+                at: start + Duration::from_millis(ms),
+            })
+        };
+        let (seek, slide) = (jump(40.0, 0), jump(70.0, 500));
+        let now = start + Duration::from_millis(600);
+
+        // The player still reports 30 s, although the slide ended at 70 s.
+        for before in [None, seek] {
+            let last = newest(before, slide.clone());
+            let to = seek_position(30.0, 100.0, 10.0, last.as_ref(), Some(&track), now);
+            assert_eq!(to, 80.0);
+        }
+        // A seek after the slide counts, not the slide before it.
+        assert_eq!(newest(jump(80.0, 600), slide.clone()), jump(80.0, 600));
+        assert_eq!(newest(jump(40.0, 0), None), jump(40.0, 0));
     }
 
     #[test]
