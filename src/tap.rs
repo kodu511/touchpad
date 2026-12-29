@@ -99,6 +99,9 @@ struct Tap {
     lifted: Instant,
     /// Whether a press was blocked for it.
     claimed: Option<Button>,
+    /// How many presses are still to be blocked: its own, and those of the
+    /// taps just before it that have not arrived yet.
+    clicks: u8,
 }
 
 #[derive(Debug, PartialEq)]
@@ -321,11 +324,18 @@ impl Taps {
             let in_time = now.duration_since(touch.began) < TAP && !blocked;
             !c.hold_only && !pressed && (c.claimed.is_some() || in_time)
         });
+        // After a fast double tap, the click of the first tap can arrive only
+        // now.
+        let before = self
+            .last
+            .filter(|t| now.duration_since(t.lifted) <= CLICK_WAIT)
+            .map_or(0, |t| t.clicks);
         self.last = tap.map(|c| Tap {
             spot: c.spot,
             replay: false,
             lifted: now,
             claimed: c.claimed,
+            clicks: before.saturating_add(u8::from(c.claimed.is_none())),
         });
         let Some(tap) = tap else {
             self.finish_single();
@@ -395,8 +405,9 @@ impl Taps {
         } else if let Some(last) = &mut self.last
             && last.lifted == tap.lifted
         {
-            // A click arriving after an early interruption must pass through.
-            self.last = None;
+            // Its click arriving after an early interruption must pass through.
+            // Those of the taps before it are still blocked.
+            last.clicks = last.clicks.saturating_sub(1);
         }
     }
 
@@ -441,7 +452,10 @@ impl Taps {
                     || now.duration_since(touch.began) >= LANDING
                     || emptied.is_none_or(|at| touch.began.duration_since(at) > CLICK_WAIT) =>
             {
-                touch.claim(button, now)
+                // A finger that holds a click already got the one of the tap
+                // before, if that tap still waits for one.
+                let holds = !touch.pressed && touch.candidate.is_some_and(|c| c.claimed.is_some());
+                touch.claim(button, now) || (holds && self.claim_last(button, now))
             }
             // An empty pad, or a finger that just landed.
             _ => self.claim_last(button, now),
@@ -452,10 +466,11 @@ impl Taps {
         block
     }
 
-    /// Takes a press for the tap before, but only one.
+    /// Takes a press for the tap before, but only one for each tap.
     fn claim_last(&mut self, button: Button, now: Instant) -> bool {
         match &mut self.last {
-            Some(tap) if tap.claimed.is_none() && now.duration_since(tap.lifted) <= CLICK_WAIT => {
+            Some(tap) if tap.clicks > 0 && now.duration_since(tap.lifted) <= CLICK_WAIT => {
+                tap.clicks -= 1;
                 tap.claimed = Some(button);
                 if let Some(pending) = &mut self.pending
                     && pending.lifted == tap.lifted
@@ -1148,6 +1163,83 @@ mod tests {
         assert!(run.press(378));
         assert!(run.release());
         assert!(!run.needs_hook(600));
+    }
+
+    /// The second tap lifts before the click of the first one arrives.
+    #[test]
+    fn a_fast_double_tap_blocks_both_clicks() {
+        for (place, double) in [(LEFT, false), ((3.0, 3.0), true)] {
+            // The first release can arrive before the second press, or after it.
+            for release_first in [true, false] {
+                let mut run = Run::new();
+                run.taps.doubles[0] = double;
+                run.finger(0, place);
+                run.lift(80);
+                run.finger(120, place);
+                run.lift(150);
+                assert!(run.press(155), "{double}");
+                if release_first {
+                    assert!(run.release(), "{double}");
+                }
+                assert!(run.press(210), "{double}");
+                assert!(run.release(), "{double}");
+                if !release_first {
+                    assert!(run.release(), "{double}");
+                }
+                assert!(!run.release(), "{double}");
+                // A real click after them passes, with its release.
+                assert!(!run.press(230), "{double}");
+                assert!(!run.release(), "{double}");
+            }
+        }
+    }
+
+    /// The first click can come late enough to count for the second finger.
+    #[test]
+    fn a_fast_double_tap_blocks_both_clicks_that_come_during_the_second() {
+        // The second click comes before the second lift, or after it.
+        for second in [149, 210] {
+            let mut run = Run::new();
+            run.tap(0, LEFT);
+            run.finger(120, LEFT);
+            assert!(run.press(152), "{second}");
+            if second < 160 {
+                assert!(run.press(159), "{second}");
+            }
+            assert_eq!(run.lift(160), LEFT_EDGE);
+            if second > 160 {
+                assert!(run.press(second), "{second}");
+            }
+            assert!(run.release());
+            assert!(run.release());
+            assert!(!run.press(230), "{second}");
+            assert!(!run.release());
+        }
+    }
+
+    #[test]
+    fn only_a_click_that_can_still_come_is_waited_for() {
+        // The click of the first tap is too late by the second lift.
+        let mut run = Run::new();
+        run.finger(0, LEFT);
+        run.lift(80);
+        run.finger(200, LEFT);
+        run.lift(300);
+        assert!(run.press(305));
+        assert!(!run.press(320));
+        // A tap that turns out to need its own click back waits for that of the
+        // tap before it, and for no other.
+        let mut run = Run::new();
+        run.taps.doubles[0] = true;
+        run.taps.double_only[0] = true;
+        run.finger(0, LEFT);
+        run.lift(80);
+        run.finger(120, (3.0, 3.0));
+        run.lift(150);
+        run.key(152);
+        assert!(run.press(155));
+        assert!(!run.press(210));
+        assert_eq!(run.taps.pending_single(None, true), None);
     }
 
     /// The click of the edge tap arrives before the next finger lands, or right

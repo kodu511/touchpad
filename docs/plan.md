@@ -43,7 +43,7 @@ Every tap starts off, so an update changes nothing until the user chooses an act
 8. Mute and seek actions show the level bar for one second when enabled.
 9. A corner with double tap enabled waits up to 350 ms after its first tap. If no matching second tap arrives, its single-tap action runs; a matching pair runs the double-tap action once. An intervening touch breaks the pair. A corner hold fires once after its configured 0.5–5 second duration (default 3 seconds); lifting after it fires does not also tap. A corner with only a hold assignment still allows ordinary short clicks. A touch, a slide or a key that ends the wait runs the waiting tap before anything else, and its click is not replayed during a slide. The waiting tap also runs or clicks, with the settings it was made under, after a pause, in a program where gestures are off and when touch data stops.
 
-A click can arrive just before the report of the lift, or only after the next finger lands. The app blocks a click that arrives while the finger can still tap an action, or within 150 ms after the lift. A click within 30 ms after a landing belongs to the tap before. The button release that belongs to a blocked press is blocked too. These numbers come from a recording of one touchpad.
+A click can arrive just before the report of the lift, or only after the next finger lands. The app blocks a click that arrives while the finger can still tap an action, or within 150 ms after the lift. A click within 30 ms after a landing belongs to the tap before. The button release that belongs to a blocked press is blocked too. After two quick taps, both clicks are blocked, although both can arrive after the second lift. These numbers come from a recording of one touchpad.
 
 ## Settings
 
