@@ -1689,7 +1689,7 @@ fn tile_of(tap: &TapAction) -> Tile {
 fn tile_name(tile: Tile) -> &'static str {
     match tile {
         Tile::SeekBackward => "Seek back",
-        Tile::SeekForward => "Seek forward",
+        Tile::SeekForward => "Seek ahead",
         Tile::Mute => "Mute",
         Tile::PlayPause => "Play",
         Tile::Next => "Next",
