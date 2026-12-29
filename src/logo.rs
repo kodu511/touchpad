@@ -1,7 +1,7 @@
 //! The app's logo, a touchpad with a bar on three of its edges. The same shape
 //! is in `assets/icon.svg` and `assets/icon.ico`.
 
-use crate::canvas::{Canvas, Rect};
+use crate::canvas::{Canvas, Rect, rect};
 
 /// The logo is this many units wide and high.
 const SIZE: f32 = 64.0;
@@ -17,20 +17,16 @@ pub type Bars = [f32; 3];
 
 /// The full bars in units, in the order of `Bars`.
 const BARS: [(Rect, u32); 3] = [
-    (bar(9.0, 12.0, 8.0, 40.0), GRAY),
-    (bar(21.0, 44.0, 22.0, 8.0), GRAY),
-    (bar(47.0, 12.0, 8.0, 40.0), GREEN),
+    (rect(9.0, 12.0, 8.0, 40.0), GRAY),
+    (rect(21.0, 44.0, 22.0, 8.0), GRAY),
+    (rect(47.0, 12.0, 8.0, 40.0), GREEN),
 ];
-
-const fn bar(x: f32, y: f32, w: f32, h: f32) -> Rect {
-    Rect { x, y, w, h }
-}
 
 /// Draws the logo with its upper left corner at `x` and `y`. The upright bars
 /// grow from the bottom, and the flat one grows from the left.
 pub fn draw(canvas: &mut Canvas, (x, y): (f32, f32), size: f32, bars: Bars) {
     let unit = size / SIZE;
-    let tile = bar(x, y, size, size);
+    let tile = rect(x, y, size, size);
     canvas.fill(tile, CORNER * unit, TILE);
     for ((full, color), part) in BARS.into_iter().zip(bars) {
         if part <= 0.0 {
@@ -41,13 +37,13 @@ pub fn draw(canvas: &mut Canvas, (x, y): (f32, f32), size: f32, bars: Bars) {
         } else {
             (full.w * part, full.h)
         };
-        let rect = Rect {
+        let place = Rect {
             x: x + full.x * unit,
             y: y + (full.y + full.h - h) * unit,
             w: w * unit,
             h: h * unit,
         };
-        canvas.fill(rect, rect.w.min(rect.h) / 2.0, color);
+        canvas.fill(place, place.w.min(place.h) / 2.0, color);
     }
 }
 
@@ -59,7 +55,7 @@ pub fn icon(size: i32, paused: bool) -> Canvas {
     let side = size as f32;
     // GDI+ puts the middle of a pixel, not its corner, on a whole number.
     let fill = |canvas: &mut Canvas, x: f32, y: f32, w: f32, h: f32, radius: f32, color| {
-        canvas.fill(bar(x - 0.5, y - 0.5, w, h), radius, color);
+        canvas.fill(rect(x - 0.5, y - 0.5, w, h), radius, color);
     };
     fill(&mut canvas, 0.0, 0.0, side, side, CORNER * unit, TILE);
     for (full, color) in BARS {
@@ -101,17 +97,10 @@ mod tests {
     #[test]
     #[ignore = "writes files"]
     fn preview() {
-        std::fs::create_dir_all("target/preview").unwrap();
         for paused in [false, true] {
             for size in [16, 20, 24, 32, 40, 48, 64, 256] {
                 let name = if paused { "logo-paused" } else { "logo" };
-                let pixels = icon(size, paused);
-                let bytes: Vec<u8> = pixels
-                    .pixels()
-                    .iter()
-                    .flat_map(|p| p.to_le_bytes())
-                    .collect();
-                std::fs::write(format!("target/preview/{name}-{size}x{size}.bgra"), bytes).unwrap();
+                icon(size, paused).save_preview(name);
             }
         }
     }

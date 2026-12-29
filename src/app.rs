@@ -17,7 +17,7 @@ use windows::core::{Error, Result, w};
 
 use crate::actions::Actions;
 use crate::config::{Action, Config, ConfigFile, EdgeSettings, TapAction};
-use crate::cursor::{self, ClickBlock, Freeze};
+use crate::cursor::{self, MouseHook};
 use crate::foreground;
 use crate::gesture::{Edge, Event, Recognizer, Spot, Strips};
 use crate::tap::Taps;
@@ -80,8 +80,8 @@ struct App {
     /// Whether the touch in progress began in a program where gestures are off.
     disabled_here: bool,
     sliding: bool,
-    freeze: Option<Freeze>,
-    click_block: Option<ClickBlock>,
+    freeze: Option<MouseHook>,
+    click_block: Option<MouseHook>,
     last_report: Instant,
     slowest_update: Duration,
 }
@@ -91,6 +91,26 @@ pub enum End {
     Quit,
     /// An update replaced the `.exe`.
     Restart,
+}
+
+/// A window that is never shown. Raw Input needs one to send reports to.
+pub fn message_window() -> Result<HWND> {
+    unsafe {
+        CreateWindowExW(
+            WINDOW_EX_STYLE(0),
+            w!("STATIC"),
+            None,
+            WINDOW_STYLE(0),
+            0,
+            0,
+            0,
+            0,
+            Some(HWND_MESSAGE),
+            None,
+            None,
+            None,
+        )
+    }
 }
 
 /// `splash` plays the start animation and then opens the settings window.
@@ -114,23 +134,7 @@ pub fn run(splash: bool) -> Result<End> {
         );
     }
 
-    // A window that is never shown. Raw Input needs one to send reports to.
-    let window = unsafe {
-        CreateWindowExW(
-            WINDOW_EX_STYLE(0),
-            w!("STATIC"),
-            None,
-            WINDOW_STYLE(0),
-            0,
-            0,
-            0,
-            0,
-            Some(HWND_MESSAGE),
-            None,
-            None,
-            None,
-        )?
-    };
+    let window = message_window()?;
     touchpad::register(window)?;
     if let Err(e) = typing::register(window) {
         eprintln!("Could not notice typing, so a palm may count as a tap: {e}");
@@ -263,7 +267,7 @@ impl App {
     fn watch_clicks(&mut self, now: Instant) {
         let needed = cursor::with_taps(|taps| taps.needs_hook(now));
         if needed && self.click_block.is_none() {
-            self.click_block = ClickBlock::start()
+            self.click_block = MouseHook::block_clicks()
                 .inspect_err(|e| eprintln!("Could not block the clicks of taps: {e}"))
                 .ok();
             if self.click_block.is_some() {
@@ -374,7 +378,7 @@ impl App {
 
     fn hold_cursor(&mut self) {
         if self.freeze.is_none() {
-            self.freeze = Freeze::start()
+            self.freeze = MouseHook::freeze()
                 .inspect_err(|e| eprintln!("Could not freeze the cursor: {e}"))
                 .ok();
         }
@@ -447,10 +451,9 @@ pub fn settings_in_front(config: &Config, products: &mut Products) -> (Option<us
         .flatten();
     let found = program.and_then(|program| {
         config.find_app(&program.name(), || {
-            let read = || program.product();
             products
                 .entry(program.path.clone())
-                .or_insert_with(read)
+                .or_insert_with(|| program.product())
                 .clone()
         })
     });

@@ -381,17 +381,14 @@ mod tests {
         frame.add(contact(2, true));
         assert_eq!(frame.take().unwrap().fingers.len(), 2);
 
-        // A palm or a press in either report stays with the set.
+        // A palm in either report stays with the set.
         for palm_first in [true, false] {
             frame.begin(2);
-            frame.touches.pressed |= palm_first;
             frame.add(contact(1, !palm_first));
             frame.begin(0);
-            frame.touches.pressed |= !palm_first;
             frame.add(contact(2, palm_first));
             let touches = frame.take().unwrap();
             assert_eq!((touches.fingers.len(), touches.palm), (1, true));
-            assert!(touches.pressed);
         }
 
         // The next set starts clean.

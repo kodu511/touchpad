@@ -18,6 +18,7 @@ mod keys;
 mod level;
 mod live_switcher;
 mod logo;
+mod matrix;
 mod media;
 mod record;
 mod settings;

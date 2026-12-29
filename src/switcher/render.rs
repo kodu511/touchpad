@@ -15,6 +15,7 @@ use windows::Win32::Foundation::HWND;
 use windows::core::Result;
 
 use super::{CardView, Frame, Picture};
+use crate::matrix::adjugate;
 use screen::Screen;
 
 /// How far the shadow and the green halo reach, in pixels at 96 DPI.
@@ -23,36 +24,31 @@ const HALO_REACH: f32 = 47.0;
 /// How far the glow of a lit dot reaches, in radii.
 const GLOW_REACH: f32 = 4.0;
 
-const BACKDROP: [f32; 3] = [
-    0x06 as f32 / 255.0,
-    0x0B as f32 / 255.0,
-    0x09 as f32 / 255.0,
-];
-const GREEN: [f32; 3] = [
-    0x34 as f32 / 255.0,
-    0xE0 as f32 / 255.0,
-    0x80 as f32 / 255.0,
-];
-const GREY: [f32; 3] = [
-    0x70 as f32 / 255.0,
-    0x78 as f32 / 255.0,
-    0x80 as f32 / 255.0,
-];
-const SURFACE_TOP: [f32; 3] = [
-    0x3D as f32 / 255.0,
-    0x42 as f32 / 255.0,
-    0x48 as f32 / 255.0,
-];
-const SURFACE_BOTTOM: [f32; 3] = [
-    0x2F as f32 / 255.0,
-    0x33 as f32 / 255.0,
-    0x38 as f32 / 255.0,
-];
+const BACKDROP_RGB: u32 = 0x06_0B_09;
+const BACKDROP: [f32; 3] = rgb(BACKDROP_RGB);
+const GREEN: [f32; 3] = rgb(0x34_E0_80);
+const GREY: [f32; 3] = rgb(0x70_78_80);
+const SURFACE_TOP: [f32; 3] = rgb(0x3D_42_48);
+const SURFACE_BOTTOM: [f32; 3] = rgb(0x2F_33_38);
 
-/// Backdrop integer channels for fast interior shading.
-const BACKDROP_R: u32 = 0x06;
-const BACKDROP_G: u32 = 0x0B;
-const BACKDROP_B: u32 = 0x09;
+const fn rgb(color: u32) -> [f32; 3] {
+    [
+        (color >> 16) as f32 / 255.0,
+        (color >> 8 & 0xFF) as f32 / 255.0,
+        (color & 0xFF) as f32 / 255.0,
+    ]
+}
+
+/// The channels of a pixel that are mixed at once.
+const RB: u32 = 0x00FF_00FF;
+const G: u32 = 0x0000_FF00;
+
+/// Mixes the channels in `mask`. Half a step makes the result round.
+#[inline(always)]
+fn mix(a: u32, b: u32, share: u32, mask: u32) -> u32 {
+    let half = mask & 0x0080_0080 | (mask & 0x0000_0100) << 7;
+    ((a & mask) * (256 - share) + (b & mask) * share + half) >> 8 & mask
+}
 
 /// Perspective span subdivision length for fast card interiors.
 const SPAN: usize = 16;
@@ -92,8 +88,8 @@ pub struct Renderer {
 #[derive(Default)]
 struct Textures {
     picture: Option<Texture>,
-    icon: Option<AlphaTexture>,
-    title: Option<AlphaTexture>,
+    icon: Option<Picture>,
+    title: Option<Picture>,
 }
 
 /// An opaque 24-bit BGR texture with up to two smaller mip levels (1/2 and 1/4)
@@ -111,13 +107,6 @@ struct BgrLevel {
     /// Packed B, G, R bytes with 1 trailing padding byte so `u32` unaligned loads
     /// at `idx * 3` never read past the allocation.
     bytes: Vec<u8>,
-}
-
-/// A premultiplied 32-bit BGRA texture (`0xAARRGGBB`) for icons and titles.
-struct AlphaTexture {
-    width: u32,
-    height: u32,
-    pixels: Vec<u32>,
 }
 
 impl Texture {
@@ -178,23 +167,20 @@ impl Texture {
 }
 
 impl BgrLevel {
+    /// Needs at least two pixels each way.
     fn half(&self) -> Self {
-        let nw = (self.width / 2).max(1);
-        let nh = (self.height / 2).max(1);
+        let (nw, nh) = (self.width / 2, self.height / 2);
         let sw = self.width as usize;
         let mut bytes = Vec::with_capacity(nw as usize * nh as usize * 3 + 1);
         for y in 0..nh as usize {
-            let sy = y * 2;
-            let sy1 = (sy + 1).min(self.height as usize - 1);
-            let row0 = sy * sw;
-            let row1 = sy1 * sw;
+            let row0 = y * 2 * sw;
+            let row1 = row0 + sw;
             for x in 0..nw as usize {
                 let sx = x * 2;
-                let sx1 = (sx + 1).min(sw - 1);
                 let i00 = (row0 + sx) * 3;
-                let i10 = (row0 + sx1) * 3;
+                let i10 = (row0 + sx + 1) * 3;
                 let i01 = (row1 + sx) * 3;
-                let i11 = (row1 + sx1) * 3;
+                let i11 = (row1 + sx + 1) * 3;
                 for c in 0..3 {
                     let sum = u32::from(self.bytes[i00 + c])
                         + u32::from(self.bytes[i10 + c])
@@ -235,8 +221,6 @@ impl BgrLevel {
         let y1 = (y0 + 1).min(h - 1);
         let fx = ((tx - x0 as f32) * 256.0 + 0.5) as u32;
         let fy = ((ty - y0 as f32) * 256.0 + 0.5) as u32;
-        let ifx = 256 - fx;
-        let ify = 256 - fy;
 
         let r0 = y0 * w;
         let r1 = y1 * w;
@@ -245,18 +229,8 @@ impl BgrLevel {
         let p01 = self.pixel_u32(r1 + x0);
         let p11 = self.pixel_u32(r1 + x1);
 
-        let rb0 =
-            ((p00 & 0x00FF_00FF) * ifx + (p10 & 0x00FF_00FF) * fx + 0x0080_0080) >> 8 & 0x00FF_00FF;
-        let rb1 =
-            ((p01 & 0x00FF_00FF) * ifx + (p11 & 0x00FF_00FF) * fx + 0x0080_0080) >> 8 & 0x00FF_00FF;
-        let rb = (rb0 * ify + rb1 * fy + 0x0080_0080) >> 8 & 0x00FF_00FF;
-
-        let g0 =
-            ((p00 & 0x0000_FF00) * ifx + (p10 & 0x0000_FF00) * fx + 0x0000_8000) >> 8 & 0x0000_FF00;
-        let g1 =
-            ((p01 & 0x0000_FF00) * ifx + (p11 & 0x0000_FF00) * fx + 0x0000_8000) >> 8 & 0x0000_FF00;
-        let g = (g0 * ify + g1 * fy + 0x0000_8000) >> 8 & 0x0000_FF00;
-
+        let rb = mix(mix(p00, p10, fx, RB), mix(p01, p11, fx, RB), fy, RB);
+        let g = mix(mix(p00, p10, fx, G), mix(p01, p11, fx, G), fy, G);
         0xFF00_0000 | rb | g
     }
 
@@ -272,13 +246,11 @@ impl BgrLevel {
     }
 }
 
-impl AlphaTexture {
-    fn new(picture: &Picture) -> Self {
-        Self {
-            width: picture.width,
-            height: picture.height,
-            pixels: picture.pixels.clone(),
-        }
+impl Picture {
+    /// Whether it has pixels, and as many as its size says.
+    fn is_valid(&self) -> bool {
+        let count = self.width as usize * self.height as usize;
+        count > 0 && count == self.pixels.len()
     }
 
     /// Bilinear sample returning premultiplied `[r, g, b, a]` in `0.0..=1.0`.
@@ -331,16 +303,8 @@ impl Renderer {
         })
     }
 
-    /// Changes the size of the overlay, for another monitor.
-    pub fn resize(&mut self, size: (u32, u32)) -> Result<()> {
-        self.last = None;
-        self.screen.resize(size)
-    }
-
-    /// Forgets all windows and makes room for `count` new ones.
-    pub fn clear(&mut self, count: usize) {
-        self.windows.clear();
-        self.windows.shrink_to_fit();
+    /// Makes room for `count` windows, which have no pictures yet.
+    pub fn make_room(&mut self, count: usize) {
         self.windows.resize_with(count, Textures::default);
     }
 
@@ -361,26 +325,20 @@ impl Renderer {
         }
     }
 
-    pub fn set_icon(&mut self, index: usize, icon: &Picture) -> Result<()> {
-        let count = icon.width as usize * icon.height as usize;
+    pub fn set_icon(&mut self, index: usize, icon: Picture) {
         if let Some(window) = self.windows.get_mut(index)
-            && count > 0
-            && count == icon.pixels.len()
+            && icon.is_valid()
         {
-            window.icon = Some(AlphaTexture::new(icon));
+            window.icon = Some(icon);
         }
-        Ok(())
     }
 
-    pub fn set_title(&mut self, index: usize, title: &Picture) -> Result<()> {
-        let count = title.width as usize * title.height as usize;
+    pub fn set_title(&mut self, index: usize, title: Picture) {
         if let Some(window) = self.windows.get_mut(index)
-            && count > 0
-            && count == title.pixels.len()
+            && title.is_valid()
         {
-            window.title = Some(AlphaTexture::new(title));
+            window.title = Some(title);
         }
-        Ok(())
     }
 
     /// Waits for the next display refresh. Call before `Scene::step` so the frame
@@ -631,7 +589,7 @@ fn prepare_card(
     ];
     let inv = invert_3x3(m)?;
 
-    // Project the 4 outer quad corners in counter-clockwise order.
+    // Project the 4 outer quad corners in order.
     let mut projected = [(0.0f32, 0.0f32); 4];
     let mut all_in_front = true;
     let mut min_x = f32::INFINITY;
@@ -691,7 +649,7 @@ fn prepare_card(
     ]
     .map(|(w, h)| (w.max(0.0), h.max(0.0)));
 
-    // Choose mip level matching `MipLODBias = -0.4` from `deck.hlsl`.
+    // The -0.4 below picks a slightly larger level, which keeps pictures sharper.
     let lod = if let Some(pic) = window.and_then(|w| w.picture.as_ref()) {
         let l0 = &pic.levels[0];
         let tex_per_px_u = (l0.width as f32 / cw) / across_s.max(1e-6);
@@ -733,31 +691,14 @@ fn prepare_card(
 }
 
 fn invert_3x3(m: [[f32; 3]; 3]) -> Option<[[f32; 3]; 3]> {
-    let c00 = m[1][1] * m[2][2] - m[1][2] * m[2][1];
-    let c01 = m[1][2] * m[2][0] - m[1][0] * m[2][2];
-    let c02 = m[1][0] * m[2][1] - m[1][1] * m[2][0];
-    let det = m[0][0] * c00 + m[0][1] * c01 + m[0][2] * c02;
+    let columns = [0, 1, 2].map(|i| m.map(|row| row[i]));
+    let rows = adjugate(columns);
+    let det = m[0][0] * rows[0][0] + m[0][1] * rows[1][0] + m[0][2] * rows[2][0];
     if det.abs() < 1e-12 {
         return None;
     }
     let inv = 1.0 / det;
-    Some([
-        [
-            c00 * inv,
-            (m[0][2] * m[2][1] - m[0][1] * m[2][2]) * inv,
-            (m[0][1] * m[1][2] - m[0][2] * m[1][1]) * inv,
-        ],
-        [
-            c01 * inv,
-            (m[0][0] * m[2][2] - m[0][2] * m[2][0]) * inv,
-            (m[0][2] * m[1][0] - m[0][0] * m[1][2]) * inv,
-        ],
-        [
-            c02 * inv,
-            (m[0][1] * m[2][0] - m[0][0] * m[2][1]) * inv,
-            (m[0][0] * m[1][1] - m[0][1] * m[1][0]) * inv,
-        ],
-    ])
+    Some(rows.map(|row| row.map(|value| value * inv)))
 }
 
 /// Draws the rows from `top` on that fit into `pixels`.
@@ -935,25 +876,44 @@ impl CardRow {
         Some(row)
     }
 
-    /// The pixels of `within` whose point is less than `size` from the middle.
+    /// The pixels of `within` whose point is less than `w` and `h` from the middle.
     #[inline(always)]
-    fn inside(&self, size: (f32, f32), within: Range<usize>) -> Range<usize> {
-        if size.0 <= 0.0 || size.1 <= 0.0 {
+    fn inside(&self, (w, h): (f32, f32), within: Range<usize>) -> Range<usize> {
+        if w <= 0.0 || h <= 0.0 {
             return within.end..within.end;
         }
-        let (start, end) = interior_span(
-            self.u.0,
-            self.u.1,
-            self.v.0,
-            self.v.1,
-            self.q.0,
-            self.q.1,
-            size.0,
-            size.1,
-            within.start,
-            within.end,
-        );
-        start..end
+        let ((u0, du), (v0, dv), (q0, dq)) = (self.u, self.v, self.q);
+        let mut lo = within.start as f32 + 0.5;
+        let mut hi = within.end as f32 - 0.5;
+
+        // Constrain `a * sx + b >= 0` on `[lo, hi]`.
+        let mut constrain = |a: f32, b: f32| -> bool {
+            if a > 1e-12 {
+                lo = lo.max(-b / a);
+            } else if a < -1e-12 {
+                hi = hi.min(-b / a);
+            } else if b < 0.0 {
+                return false;
+            }
+            lo <= hi
+        };
+
+        // q > 0
+        if !constrain(dq, q0 - 1e-5) {
+            return within.end..within.end;
+        }
+        // w * q - u >= 0  and  w * q + u >= 0
+        if !constrain(w * dq - du, w * q0 - u0) || !constrain(w * dq + du, w * q0 + u0) {
+            return within.end..within.end;
+        }
+        // h * q - v >= 0  and  h * q + v >= 0
+        if !constrain(h * dq - dv, h * q0 - v0) || !constrain(h * dq + dv, h * q0 + v0) {
+            return within.end..within.end;
+        }
+
+        let ix0 = ((lo - 0.5).ceil().max(within.start as f32) as usize).min(within.end);
+        let ix1 = (((hi - 0.5).floor() + 1.0).max(ix0 as f32) as usize).min(within.end);
+        ix0..ix1
     }
 }
 
@@ -1014,31 +974,6 @@ fn render_dot(row: &mut [u32], part: Range<usize>, y: usize, dot: &PreparedDot) 
 
     if unlit {
         let op = dot.opacity;
-        {
-            let dy = (y as f32 + 0.5) - dot.cy;
-            let dy2 = dy * dy;
-            for (x, dst) in part.clone().zip(&mut row[part]) {
-                let dx = (x as f32 + 0.5) - dot.cx;
-                let d2 = dx * dx + dy2;
-                if d2 > max_d2 {
-                    continue;
-                }
-                let inside = (r - d2.sqrt() + 0.5).clamp(0.0, 1.0);
-                let a = inside * op;
-                if a <= 0.0 {
-                    continue;
-                }
-                let src = [GREY[0] * a, GREY[1] * a, GREY[2] * a, a];
-                *dst = blend_over(src, *dst);
-            }
-        }
-        return;
-    }
-
-    let inv_glow = 1.0 / (r * GLOW_REACH);
-    let lit = dot.lit;
-    let op = dot.opacity;
-    {
         let dy = (y as f32 + 0.5) - dot.cy;
         let dy2 = dy * dy;
         for (x, dst) in part.clone().zip(&mut row[part]) {
@@ -1047,42 +982,63 @@ fn render_dot(row: &mut [u32], part: Range<usize>, y: usize, dot: &PreparedDot) 
             if d2 > max_d2 {
                 continue;
             }
-            let dist = d2.sqrt();
-            let inside = (r - dist + 0.5).clamp(0.0, 1.0);
-            let color = if inside > 0.0 {
-                let ax = dx * inv_r;
-                let ay = dy * inv_r;
-                let az = (1.0 - (ax * ax + ay * ay)).max(0.0).sqrt();
-                let light = (ax * -0.44 + ay * -0.56 + az * 0.70).clamp(0.0, 1.0);
-                let l2 = light * light;
-                let l4 = l2 * l2;
-                let l10 = l4 * l4 * l2;
-                let spec = 0.65 * l10;
-                let g_mul = 0.50 + 0.55 * light;
-                let gr = (GREEN[0] * g_mul + (0.88 - GREEN[0] * g_mul) * spec).clamp(0.0, 1.0);
-                let gg = (GREEN[1] * g_mul + (1.00 - GREEN[1] * g_mul) * spec).clamp(0.0, 1.0);
-                let gb = (GREEN[2] * g_mul + (0.94 - GREEN[2] * g_mul) * spec).clamp(0.0, 1.0);
-                let cr = GREY[0] + (gr - GREY[0]) * lit;
-                let cg = GREY[1] + (gg - GREY[1]) * lit;
-                let cb = GREY[2] + (gb - GREY[2]) * lit;
-                [cr * inside, cg * inside, cb * inside, inside]
-            } else {
-                [0.0; 4]
-            };
-
-            let fade = (1.0 - dist * inv_glow).clamp(0.0, 1.0);
-            let glow = 0.42 * lit * fade * fade * fade;
-            let below = [GREEN[0] * glow, GREEN[1] * glow, GREEN[2] * glow, glow];
-            let inv_a = 1.0 - color[3];
-            let out = [
-                (color[0] + below[0] * inv_a) * op,
-                (color[1] + below[1] * inv_a) * op,
-                (color[2] + below[2] * inv_a) * op,
-                (color[3] + below[3] * inv_a) * op,
-            ];
-            if out[3] > 0.0 {
-                *dst = blend_over(out, *dst);
+            let inside = (r - d2.sqrt() + 0.5).clamp(0.0, 1.0);
+            let a = inside * op;
+            if a <= 0.0 {
+                continue;
             }
+            let src = [GREY[0] * a, GREY[1] * a, GREY[2] * a, a];
+            *dst = blend_over(src, *dst);
+        }
+        return;
+    }
+
+    let inv_glow = 1.0 / (r * GLOW_REACH);
+    let lit = dot.lit;
+    let op = dot.opacity;
+    let dy = (y as f32 + 0.5) - dot.cy;
+    let dy2 = dy * dy;
+    for (x, dst) in part.clone().zip(&mut row[part]) {
+        let dx = (x as f32 + 0.5) - dot.cx;
+        let d2 = dx * dx + dy2;
+        if d2 > max_d2 {
+            continue;
+        }
+        let dist = d2.sqrt();
+        let inside = (r - dist + 0.5).clamp(0.0, 1.0);
+        let color = if inside > 0.0 {
+            let ax = dx * inv_r;
+            let ay = dy * inv_r;
+            let az = (1.0 - (ax * ax + ay * ay)).max(0.0).sqrt();
+            let light = (ax * -0.44 + ay * -0.56 + az * 0.70).clamp(0.0, 1.0);
+            let l2 = light * light;
+            let l4 = l2 * l2;
+            let l10 = l4 * l4 * l2;
+            let spec = 0.65 * l10;
+            let g_mul = 0.50 + 0.55 * light;
+            let gr = (GREEN[0] * g_mul + (0.88 - GREEN[0] * g_mul) * spec).clamp(0.0, 1.0);
+            let gg = (GREEN[1] * g_mul + (1.00 - GREEN[1] * g_mul) * spec).clamp(0.0, 1.0);
+            let gb = (GREEN[2] * g_mul + (0.94 - GREEN[2] * g_mul) * spec).clamp(0.0, 1.0);
+            let cr = GREY[0] + (gr - GREY[0]) * lit;
+            let cg = GREY[1] + (gg - GREY[1]) * lit;
+            let cb = GREY[2] + (gb - GREY[2]) * lit;
+            [cr * inside, cg * inside, cb * inside, inside]
+        } else {
+            [0.0; 4]
+        };
+
+        let fade = (1.0 - dist * inv_glow).clamp(0.0, 1.0);
+        let glow = 0.42 * lit * fade * fade * fade;
+        let below = [GREEN[0] * glow, GREEN[1] * glow, GREEN[2] * glow, glow];
+        let inv_a = 1.0 - color[3];
+        let out = [
+            (color[0] + below[0] * inv_a) * op,
+            (color[1] + below[1] * inv_a) * op,
+            (color[2] + below[2] * inv_a) * op,
+            (color[3] + below[3] * inv_a) * op,
+        ];
+        if out[3] > 0.0 {
+            *dst = blend_over(out, *dst);
         }
     }
 }
@@ -1179,7 +1135,7 @@ fn render_exact(
     card: &PreparedCard,
     line: &CardRow,
     level: Option<&BgrLevel>,
-    icon: Option<&AlphaTexture>,
+    icon: Option<&Picture>,
 ) {
     for x in part {
         card_pixel(row, x, y, line.u.0, line.v.0, line.q.0, card, level, icon);
@@ -1285,59 +1241,6 @@ fn scanline_quad_span(
     (rx0, rx1)
 }
 
-/// Solves `|u(sx)| <= inner_w * q(sx)`, `|v(sx)| <= inner_h * q(sx)`, and `q(sx) > 0`
-/// for `sx = x + 0.5` along a scanline, returning the strictly-interior pixel range `[ix0, ix1)`.
-#[inline(always)]
-#[allow(clippy::too_many_arguments)]
-fn interior_span(
-    u0: f32,
-    du: f32,
-    v0: f32,
-    dv: f32,
-    q0: f32,
-    dq: f32,
-    inner_w: f32,
-    inner_h: f32,
-    rx0: usize,
-    rx1: usize,
-) -> (usize, usize) {
-    let mut lo = rx0 as f32 + 0.5;
-    let mut hi = rx1 as f32 - 0.5;
-
-    // Constrain `a * sx + b >= 0` on `[lo, hi]`.
-    let mut constrain = |a: f32, b: f32| -> bool {
-        if a > 1e-12 {
-            lo = lo.max(-b / a);
-        } else if a < -1e-12 {
-            hi = hi.min(-b / a);
-        } else if b < 0.0 {
-            return false;
-        }
-        lo <= hi
-    };
-
-    // q > 0
-    if !constrain(dq, q0 - 1e-5) {
-        return (rx1, rx1);
-    }
-    // inner_w * q - u >= 0  and  inner_w * q + u >= 0
-    if !constrain(inner_w * dq - du, inner_w * q0 - u0)
-        || !constrain(inner_w * dq + du, inner_w * q0 + u0)
-    {
-        return (rx1, rx1);
-    }
-    // inner_h * q - v >= 0  and  inner_h * q + v >= 0
-    if !constrain(inner_h * dq - dv, inner_h * q0 - v0)
-        || !constrain(inner_h * dq + dv, inner_h * q0 + v0)
-    {
-        return (rx1, rx1);
-    }
-
-    let ix0 = ((lo - 0.5).ceil().max(rx0 as f32) as usize).min(rx1);
-    let ix1 = (((hi - 0.5).floor() + 1.0).max(ix0 as f32) as usize).min(rx1);
-    (ix0, ix1)
-}
-
 /// Draws the picture of a window on the face of its card.
 #[inline(always)]
 fn render_picture(
@@ -1363,15 +1266,8 @@ fn render_picture(
     };
     let shade = (card.shade.clamp(0.0, 1.0) * 256.0 + 0.5) as u32;
     let keep = 256 - shade;
-    let shade_rb = (BACKDROP_R << 16 | BACKDROP_B) * shade + 0x0080_0080;
-    let shade_g = (BACKDROP_G << 8) * shade + 0x0000_8000;
-    const RB: u32 = 0x00FF_00FF;
-    const G: u32 = 0x0000_FF00;
-    // Mixes the channels in `mask`. Half a step makes the result round.
-    let mix = |a: u32, b: u32, share: u32, mask: u32| {
-        let half = mask & 0x0080_0080 | (mask & 0x0000_0100) << 7;
-        ((a & mask) * (256 - share) + (b & mask) * share + half) >> 8 & mask
-    };
+    let shade_rb = (BACKDROP_RGB & RB) * shade + 0x0080_0080;
+    let shade_g = (BACKDROP_RGB & G) * shade + 0x0000_8000;
 
     let mut start = part.start;
     while start < part.end {
@@ -1482,7 +1378,7 @@ fn card_pixel(
     q_row: f32,
     card: &PreparedCard,
     pic_level: Option<&BgrLevel>,
-    icon: Option<&AlphaTexture>,
+    icon: Option<&Picture>,
 ) {
     let px = x as f32 + 0.5;
     let inv = card.inv;
@@ -1506,60 +1402,6 @@ fn card_pixel(
     };
 
     let grain = dither(x, y);
-    let edge_band = 1.5 * card.max_pixel;
-
-    // Fast strictly-outside path (most shadow/halo pixels): skip derivatives & face.
-    if edge > edge_band {
-        let mut a = if card.shadow > 0.0 {
-            let dark = 0.55
-                * card.shadow
-                * blurred(
-                    at_x,
-                    at_y - 14.0 * card.unit,
-                    card.half_w,
-                    card.half_h,
-                    20.0 * card.unit,
-                );
-            [0.0, 0.0, 0.0, (dark + grain * card.shadow).clamp(0.0, 1.0)]
-        } else {
-            [0.0; 4]
-        };
-        if card.glow > 0.0 {
-            let thickness = 2.5 * card.unit;
-            let away = (edge - thickness).max(0.0) / card.unit;
-            let fade = (1.0 - away / 44.0).clamp(0.0, 1.0);
-            if fade > 0.0 {
-                let halo = 0.42 * card.glow * fade * fade * (-away / 13.0).exp();
-                a = over_rgba([GREEN[0] * halo, GREEN[1] * halo, GREEN[2] * halo, halo], a);
-            }
-            if edge <= thickness + edge_band {
-                let rx = (inv[0][0] - inv[2][0] * at_x) * inv_q;
-                let ry = (inv[1][0] - inv[2][0] * at_y) * inv_q;
-                let bx = (inv[0][1] - inv[2][1] * at_x) * inv_q;
-                let by = (inv[1][1] - inv[2][1] * at_y) * inv_q;
-                let pixel = card_edge_pixel(at_x, at_y, beyond_x, beyond_y, rx, ry, bx, by);
-                let border = card.glow * coverage(edge - thickness, pixel);
-                if border > 0.0 {
-                    a = over_rgba(
-                        [
-                            GREEN[0] * border,
-                            GREEN[1] * border,
-                            GREEN[2] * border,
-                            border,
-                        ],
-                        a,
-                    );
-                }
-            }
-        }
-        let op = card.opacity;
-        let out = [a[0] * op, a[1] * op, a[2] * op, a[3] * op];
-        if out[3] > 0.0 {
-            row[x] = blend_over(out, row[x]);
-        }
-        return;
-    }
-
     // Exact screen-space derivatives `ddx(at)` and `ddy(at)`.
     let rx = (inv[0][0] - inv[2][0] * at_x) * inv_q;
     let ry = (inv[1][0] - inv[2][0] * at_y) * inv_q;
@@ -1698,17 +1540,15 @@ fn card_pixel(
 }
 
 #[inline(always)]
-fn render_title(row: &mut [u32], y: usize, title: &PreparedTitle, tex: &AlphaTexture) {
+fn render_title(row: &mut [u32], y: usize, title: &PreparedTitle, tex: &Picture) {
     let op = title.opacity;
-    {
-        let v = (y as f32 + 0.5 - title.cy) * title.inv_h + 0.5;
-        for (x, dst) in row.iter_mut().enumerate().take(title.x1).skip(title.x0) {
-            let u = (x as f32 + 0.5 - title.cx) * title.inv_w + 0.5;
-            let c = tex.sample_rgba(u, v);
-            let out = [c[0] * op, c[1] * op, c[2] * op, c[3] * op];
-            if out[3] > 0.0 {
-                *dst = blend_over(out, *dst);
-            }
+    let v = (y as f32 + 0.5 - title.cy) * title.inv_h + 0.5;
+    for (x, dst) in row.iter_mut().enumerate().take(title.x1).skip(title.x0) {
+        let u = (x as f32 + 0.5 - title.cx) * title.inv_w + 0.5;
+        let c = tex.sample_rgba(u, v);
+        let out = [c[0] * op, c[1] * op, c[2] * op, c[3] * op];
+        if out[3] > 0.0 {
+            *dst = blend_over(out, *dst);
         }
     }
 }

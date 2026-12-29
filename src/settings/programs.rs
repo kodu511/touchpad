@@ -1,27 +1,19 @@
 //! The icons of programs in the settings window. The settings file has no
 //! paths, so an icon is kept in `%APPDATA%\touchpad\icons` once it is found.
 
-use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
-use std::ptr::null_mut;
-use std::{env, fs, slice};
+use std::{env, fs};
 
-use windows::Win32::Graphics::Gdi::{
-    BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS, DeleteDC,
-    DeleteObject, GdiFlush, SelectObject,
-};
 use windows::Win32::System::Registry::{
     HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, REG_ROUTINE_FLAGS, RRF_RT_REG_EXPAND_SZ, RRF_RT_REG_SZ,
     RRF_SUBKEY_WOW6432KEY, RegGetValueW,
-};
-use windows::Win32::UI::WindowsAndMessaging::{
-    DI_MASK, DI_NORMAL, DestroyIcon, DrawIconEx, HICON, PrivateExtractIconsW,
 };
 use windows::core::{HSTRING, PCWSTR};
 
 use crate::canvas::Canvas;
 use crate::config::{App, without_numbers};
 use crate::foreground::{self, Program};
+use crate::switcher::file_icon;
 
 /// The width and height of an icon, in pixels.
 const SIZE: i32 = 64;
@@ -158,72 +150,8 @@ fn registered_program(app: &App) -> Option<PathBuf> {
 
 /// Reads the icon of a program file.
 pub(super) fn extract(path: &Path) -> Option<Canvas> {
-    let mut file = [0u16; 260];
-    let name: Vec<u16> = path.as_os_str().encode_wide().collect();
-    if name.len() >= file.len() {
-        return None;
-    }
-    file[..name.len()].copy_from_slice(&name);
-    let mut icon = [HICON::default()];
-    unsafe { PrivateExtractIconsW(&file, 0, SIZE, SIZE, Some(&mut icon), None, 0) };
-    if icon[0].is_invalid() {
-        return None;
-    }
-    let canvas = draw(icon[0]);
-    let _ = unsafe { DestroyIcon(icon[0]) };
-    canvas
-}
-
-/// Draws an icon with its transparency. The colours are multiplied by the
-/// alpha, which is how the canvas keeps them.
-fn draw(icon: HICON) -> Option<Canvas> {
-    let info = BITMAPINFO {
-        bmiHeader: BITMAPINFOHEADER {
-            biSize: size_of::<BITMAPINFOHEADER>() as u32,
-            biWidth: SIZE,
-            // Negative means the first row is at the top.
-            biHeight: -SIZE,
-            biPlanes: 1,
-            biBitCount: 32,
-            ..Default::default()
-        },
-        ..Default::default()
-    };
-    let count = (SIZE * SIZE) as usize;
-    let mut canvas = Canvas::new(SIZE, SIZE);
-    unsafe {
-        let mut memory = null_mut();
-        let bitmap = CreateDIBSection(None, &info, DIB_RGB_COLORS, &mut memory, None, 0).ok()?;
-        let memory = memory.cast::<u32>();
-        let dc = CreateCompatibleDC(None);
-        let previous = SelectObject(dc, bitmap.into());
-        let draw = |flags| {
-            let _ = DrawIconEx(dc, 0, 0, icon, SIZE, SIZE, 0, None, flags);
-            let _ = GdiFlush();
-        };
-        draw(DI_NORMAL);
-        canvas
-            .pixels_mut()
-            .copy_from_slice(slice::from_raw_parts(memory, count));
-        // An icon without transparency data has a mask instead. Drawn on
-        // white, the mask is black where the icon is visible.
-        if canvas.pixels().iter().all(|pixel| pixel >> 24 == 0) {
-            memory.write_bytes(0xFF, count);
-            draw(DI_MASK);
-            let mask = slice::from_raw_parts(memory, count);
-            for (pixel, mask) in canvas.pixels_mut().iter_mut().zip(mask) {
-                *pixel = if mask & 0xFF == 0 {
-                    *pixel | 0xFF << 24
-                } else {
-                    0
-                };
-            }
-        }
-        SelectObject(dc, previous);
-        let _ = DeleteDC(dc);
-        let _ = DeleteObject(bitmap.into());
-    }
-    Some(canvas)
+    let icon = file_icon(path, SIZE as u32)?;
+    Some(Canvas::from_pixels(SIZE, SIZE, &icon.pixels))
 }
 
 #[cfg(test)]
@@ -264,45 +192,6 @@ mod tests {
                 .all(|p| channels(p).iter().all(|&c| c <= alpha(p)))
         );
         assert!(extract(Path::new("C:\\missing\\none.exe")).is_none());
-    }
-
-    #[test]
-    fn an_icon_without_alpha_gets_its_transparency_from_its_mask() {
-        use windows::Win32::Graphics::Gdi::CreateBitmap;
-        use windows::Win32::UI::WindowsAndMessaging::{CreateIconIndirect, ICONINFO};
-
-        // 32 by 32 pixels: blue without alpha, and visible only in the middle.
-        let blue = [0x0000_00FFu32; 32 * 32];
-        let mut mask = [0u8; 32 * 4];
-        for (row, bytes) in mask.chunks_mut(4).enumerate() {
-            let hole = if (8..24).contains(&row) {
-                0x00FF_FF00u32
-            } else {
-                0
-            };
-            // A set bit is transparent.
-            bytes.copy_from_slice(&(!hole).to_be_bytes());
-        }
-        let icon = unsafe {
-            let color = CreateBitmap(32, 32, 1, 32, Some(blue.as_ptr().cast()));
-            let mask = CreateBitmap(32, 32, 1, 1, Some(mask.as_ptr().cast()));
-            let info = ICONINFO {
-                fIcon: true.into(),
-                hbmMask: mask,
-                hbmColor: color,
-                ..Default::default()
-            };
-            let icon = CreateIconIndirect(&info).unwrap();
-            let _ = DeleteObject(color.into());
-            let _ = DeleteObject(mask.into());
-            icon
-        };
-        let canvas = draw(icon).unwrap();
-        let _ = unsafe { DestroyIcon(icon) };
-        let at = |x: usize, y: usize| canvas.pixels()[y * 64 + x];
-        assert_eq!(at(32, 32), 0xFF00_00FF);
-        assert_eq!(at(2, 2), 0);
-        assert_eq!(at(60, 32), 0);
     }
 
     #[test]

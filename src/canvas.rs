@@ -17,7 +17,7 @@ use windows::core::{HSTRING, PCWSTR, Result};
 /// 32-bit colour with the alpha already multiplied in, as Windows expects.
 const PIXEL_FORMAT: i32 = 0xE200B;
 
-/// The fonts from `add_font`.
+/// The fonts from `add_fonts`.
 static FONTS: AtomicPtr<GpFontCollection> = AtomicPtr::new(null_mut());
 
 /// Pixels from the left and from the top.
@@ -29,6 +29,37 @@ pub struct Rect {
     pub y: f32,
     pub w: f32,
     pub h: f32,
+}
+
+pub const fn rect(x: f32, y: f32, w: f32, h: f32) -> Rect {
+    Rect { x, y, w, h }
+}
+
+impl Rect {
+    pub fn times(self, scale: f32) -> Self {
+        rect(
+            self.x * scale,
+            self.y * scale,
+            self.w * scale,
+            self.h * scale,
+        )
+    }
+}
+
+/// Describes a bitmap with 32 bits for each pixel.
+pub fn bitmap_info(width: i32, height: i32) -> BITMAPINFO {
+    BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: width,
+            // Negative means the first row is at the top.
+            biHeight: -height,
+            biPlanes: 1,
+            biBitCount: 32,
+            ..Default::default()
+        },
+        ..Default::default()
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -43,8 +74,6 @@ pub struct Style {
     pub font: PCWSTR,
     pub size: f32,
     pub align: Align,
-    /// Whether long text continues on the next line instead of being cut.
-    pub wrap: bool,
 }
 
 /// Colours are 0xAARRGGBB. Drawing errors are ignored, because the worst
@@ -64,18 +93,7 @@ impl Canvas {
     pub fn new(width: i32, height: i32) -> Self {
         start();
         let len = (width * height) as usize;
-        let info = BITMAPINFO {
-            bmiHeader: BITMAPINFOHEADER {
-                biSize: size_of::<BITMAPINFOHEADER>() as u32,
-                biWidth: width,
-                // Negative means the first row is at the top.
-                biHeight: -height,
-                biPlanes: 1,
-                biBitCount: 32,
-                ..Default::default()
-            },
-            ..Default::default()
-        };
+        let info = bitmap_info(width, height);
         let (mut memory, mut bitmap, mut graphics) = (null_mut(), null_mut(), null_mut());
         let dib = unsafe {
             let dib = CreateDIBSection(None, &info, DIB_RGB_COLORS, &mut memory, None, 0)
@@ -104,6 +122,15 @@ impl Canvas {
             bitmap,
             graphics,
         }
+    }
+
+    /// A canvas with these pixels. It stays empty if their number is wrong.
+    pub fn from_pixels(width: i32, height: i32, pixels: &[u32]) -> Self {
+        let mut canvas = Self::new(width, height);
+        if canvas.pixels().len() == pixels.len() {
+            canvas.pixels_mut().copy_from_slice(pixels);
+        }
+        canvas
     }
 
     /// A square with the picture from a file, scaled with smoothing. `None` if
@@ -242,7 +269,7 @@ impl Canvas {
         }
     }
 
-    /// Wrapped text starts at the top of `rect`. Other text is centred vertically.
+    /// The text is centred vertically in `rect`, and cut if it is too long.
     pub fn text(&mut self, text: &str, style: Style, rect: Rect, color: u32) {
         // GDI+ leaves this much space on both sides of the text.
         let padding = style.size / 6.0;
@@ -332,18 +359,7 @@ impl Canvas {
 
     /// A copy as a bitmap, with transparency, for a menu. The caller deletes it.
     pub fn bitmap(&self) -> Result<HBITMAP> {
-        let info = BITMAPINFO {
-            bmiHeader: BITMAPINFOHEADER {
-                biSize: size_of::<BITMAPINFOHEADER>() as u32,
-                biWidth: self.width,
-                // Negative means the first row is at the top.
-                biHeight: -self.height,
-                biPlanes: 1,
-                biBitCount: 32,
-                ..Default::default()
-            },
-            ..Default::default()
-        };
+        let info = bitmap_info(self.width, self.height);
         let pixels = self.pixels();
         unsafe {
             let mut memory = null_mut();
@@ -351,6 +367,15 @@ impl Canvas {
             std::ptr::copy_nonoverlapping(pixels.as_ptr(), memory.cast(), pixels.len());
             Result::Ok(bitmap)
         }
+    }
+
+    /// Writes the pixels to `target/preview` for a person to look at.
+    #[cfg(test)]
+    pub fn save_preview(&self, name: &str) {
+        let bytes: Vec<u8> = self.pixels().iter().flat_map(|p| p.to_le_bytes()).collect();
+        let file = format!("target/preview/{name}-{}x{}.bgra", self.width, self.height);
+        std::fs::create_dir_all("target/preview").unwrap();
+        std::fs::write(file, bytes).unwrap();
     }
 
     /// The caller destroys the icon.
@@ -387,11 +412,6 @@ impl OpenFont {
             Align::Center => StringAlignmentCenter,
             Align::Right => StringAlignmentFar,
         };
-        let (flags, line_align) = if style.wrap {
-            (0, StringAlignmentNear)
-        } else {
-            (StringFormatFlagsNoWrap.0, StringAlignmentCenter)
-        };
         let added = FONTS.load(Ordering::Acquire);
         unsafe {
             // Without a match in the added fonts, `family` stays empty.
@@ -402,9 +422,9 @@ impl OpenFont {
                 GdipCreateFontFamilyFromName(style.font, null_mut(), &mut family);
             }
             GdipCreateFont(family, style.size, 0, UnitPixel, &mut face);
-            GdipCreateStringFormat(flags, 0, &mut format);
+            GdipCreateStringFormat(StringFormatFlagsNoWrap.0, 0, &mut format);
             GdipSetStringFormatAlign(format, align);
-            GdipSetStringFormatLineAlign(format, line_align);
+            GdipSetStringFormatLineAlign(format, StringAlignmentCenter);
             GdipSetStringFormatTrimming(format, StringTrimmingEllipsisCharacter);
         }
         Self {

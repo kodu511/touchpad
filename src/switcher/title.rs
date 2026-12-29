@@ -22,7 +22,6 @@ pub fn draw(name: &str, icon: Option<&Picture>, screen: u32, scale: f32) -> Pict
         font: BOLD,
         size: TEXT * scale,
         align: Align::Left,
-        wrap: false,
     };
     let left = MARGIN * scale + icon.map_or(0.0, |_| (ICON + GAP) * scale);
     let most = (screen as f32 / 2.0 - left).max(1.0);
@@ -39,7 +38,8 @@ pub fn draw(name: &str, icon: Option<&Picture>, screen: u32, scale: f32) -> Pict
             w: ICON * scale,
             h: ICON * scale,
         };
-        canvas.image(&to_canvas(icon), place);
+        let (w, h) = (icon.width as i32, icon.height as i32);
+        canvas.image(&Canvas::from_pixels(w, h, &icon.pixels), place);
     }
     let place = Rect {
         x: left,
@@ -58,14 +58,6 @@ pub fn draw(name: &str, icon: Option<&Picture>, screen: u32, scale: f32) -> Pict
         height: canvas.height as u32,
         pixels: canvas.pixels().to_vec(),
     }
-}
-
-fn to_canvas(picture: &Picture) -> Canvas {
-    let mut canvas = Canvas::new(picture.width as i32, picture.height as i32);
-    if canvas.pixels().len() == picture.pixels.len() {
-        canvas.pixels_mut().copy_from_slice(&picture.pixels);
-    }
-    canvas
 }
 
 #[cfg(test)]

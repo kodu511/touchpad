@@ -22,7 +22,7 @@ use windows::core::{Result, w};
 use crate::app::{Products, settings_in_front};
 use crate::brightness::Brightness;
 use crate::config::{Action, App, Config};
-use crate::cursor::{ClickBlock, Freeze, with_taps};
+use crate::cursor::{MouseHook, with_taps};
 use crate::external::External;
 use crate::gesture::{Contact, Spot};
 use crate::level::Level;
@@ -167,21 +167,21 @@ fn time_change(device: &mut impl Level, target: f64) -> Result<f64> {
 fn check_freeze() -> Result<()> {
     let start = cursor()?;
     let begin = Instant::now();
-    let freeze = Freeze::start()?;
+    let freeze = MouseHook::freeze()?;
     let install = begin.elapsed();
     // Every move goes the same way, so any that slip through add up.
     let mut slipped = 0;
     let mut frozen = start;
     for _ in 0..CHANGES {
-        nudge(2);
+        send_mouse(2, MOUSEEVENTF_MOVE, 10);
         let now = cursor()?;
         slipped += usize::from(now != frozen);
         frozen = now;
     }
     drop(freeze);
-    nudge(40);
+    send_mouse(40, MOUSEEVENTF_MOVE, 10);
     let free = cursor()?;
-    nudge(-40);
+    send_mouse(-40, MOUSEEVENTF_MOVE, 10);
     println!(
         "cursor: {slipped} of {CHANGES} moves slipped through a freeze, and it {} after it (starting a freeze took {:.2} ms)",
         if free != frozen { "moves" } else { "STUCK" },
@@ -196,20 +196,20 @@ fn cursor() -> Result<POINT> {
     Ok(point)
 }
 
-fn nudge(dx: i32) {
+fn send_mouse(dx: i32, flags: MOUSE_EVENT_FLAGS, wait_ms: u64) {
     let input = INPUT {
         r#type: INPUT_MOUSE,
         Anonymous: INPUT_0 {
             mi: MOUSEINPUT {
                 dx,
-                dwFlags: MOUSEEVENTF_MOVE,
+                dwFlags: flags,
                 ..Default::default()
             },
         },
     };
     unsafe { SendInput(&[input], size_of::<INPUT>() as i32) };
     // The hook runs only while this thread handles messages.
-    pump(Duration::from_millis(10));
+    pump(Duration::from_millis(wait_ms));
 }
 
 fn pump(time: Duration) {
@@ -238,7 +238,7 @@ thread_local! {
 fn check_taps() -> Result<()> {
     let window = click_window(cursor()?)?;
     pump(Duration::from_millis(300));
-    let hook = ClickBlock::start()?;
+    let hook = MouseHook::block_clicks()?;
     let tap = |place| {
         made_up_touch(Some(place), false);
         pump(Duration::from_millis(50));
@@ -330,8 +330,8 @@ fn send_click(window: HWND, name: &str, arrives: bool) -> Result<()> {
         return Ok(());
     }
     ARRIVED.set((0, 0));
-    send_button(MOUSEEVENTF_LEFTDOWN);
-    send_button(MOUSEEVENTF_LEFTUP);
+    send_mouse(0, MOUSEEVENTF_LEFTDOWN, 30);
+    send_mouse(0, MOUSEEVENTF_LEFTUP, 30);
     let arrived = ARRIVED.get();
     let result = match arrived {
         (0, 0) => "blocked",
@@ -344,20 +344,6 @@ fn send_click(window: HWND, name: &str, arrives: bool) -> Result<()> {
         if right { "" } else { ", which is WRONG" }
     );
     Ok(())
-}
-
-fn send_button(flags: MOUSE_EVENT_FLAGS) {
-    let input = INPUT {
-        r#type: INPUT_MOUSE,
-        Anonymous: INPUT_0 {
-            mi: MOUSEINPUT {
-                dwFlags: flags,
-                ..Default::default()
-            },
-        },
-    };
-    unsafe { SendInput(&[input], size_of::<INPUT>() as i32) };
-    pump(Duration::from_millis(30));
 }
 
 #[cfg(test)]
@@ -389,7 +375,7 @@ mod tests {
         let (mut installs, mut removals) = (Vec::new(), Vec::new());
         for _ in 0..CHANGES {
             let begin = Instant::now();
-            let hook = ClickBlock::start().unwrap();
+            let hook = MouseHook::block_clicks().unwrap();
             installs.push(begin.elapsed());
             let begin = Instant::now();
             drop(hook);
@@ -415,40 +401,28 @@ mod tests {
     #[ignore = "measures memory across all app states"]
     fn memory_audit() {
         use crate::actions::Actions;
-        use crate::config::{Action, Config};
         use crate::gesture::Edge;
         use crate::tray::Tray;
-        use windows::Win32::Foundation::HANDLE;
+        use windows::Win32::System::ProcessStatus::{
+            K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX2,
+        };
         use windows::Win32::System::Threading::GetCurrentProcess;
 
-        #[repr(C)]
-        #[derive(Default)]
-        struct Counters {
-            cb: u32,
-            page_fault_count: u32,
-            peak_ws: usize,
-            ws: usize,
-            q_peak_paged: usize,
-            q_paged: usize,
-            q_peak_nonpaged: usize,
-            q_nonpaged: usize,
-            pagefile: usize,
-            peak_pagefile: usize,
-            private_usage: usize,
-            private_ws: usize,
-            shared_commit: u64,
-        }
-        unsafe extern "system" {
-            fn K32GetProcessMemoryInfo(p: HANDLE, c: *mut Counters, cb: u32) -> i32;
-        }
         let read = || {
-            let mut c = Counters {
-                cb: size_of::<Counters>() as u32,
+            let size = size_of::<PROCESS_MEMORY_COUNTERS_EX2>() as u32;
+            let mut c = PROCESS_MEMORY_COUNTERS_EX2 {
+                cb: size,
                 ..Default::default()
             };
-            unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut c, c.cb) };
+            let found =
+                unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), (&raw mut c).cast(), size) };
+            assert!(found.as_bool());
             let mb = |b: usize| b as f64 / (1024.0 * 1024.0);
-            (mb(c.private_ws), mb(c.ws), mb(c.private_usage))
+            (
+                mb(c.PrivateWorkingSetSize),
+                mb(c.WorkingSetSize),
+                mb(c.PrivateUsage),
+            )
         };
         let check = |label: &str| {
             let (pws, ws, priv_b) = read();
@@ -517,18 +491,5 @@ mod tests {
             thread::sleep(Duration::from_millis(500));
             check(&format!("6.{cycle}. after switcher closed"));
         }
-
-        // Verify Brightness LCD works and restores original value.
-        let mut b = Brightness::open().unwrap();
-        let orig = b.get().unwrap();
-        let other = if orig > 0.5 { orig - 0.01 } else { orig + 0.01 };
-        let t0 = Instant::now();
-        b.set(other).unwrap();
-        let set_ms = t0.elapsed().as_secs_f64() * 1000.0;
-        b.set(orig).unwrap();
-        println!(
-            "Brightness (LCD ioctl) set: {set_ms:.2} ms (orig {:.0}%)",
-            orig * 100.0
-        );
     }
 }
