@@ -14,8 +14,8 @@ use crate::keys;
 use crate::level::Slider;
 use crate::live_switcher;
 use crate::media::Media;
-use crate::switcher::Switcher;
 use crate::switcher::previews::Shared;
+use crate::switcher::{self, Switcher};
 use crate::volume::Volume;
 
 /// How far the finger moves for each key press or wheel notch.
@@ -61,14 +61,34 @@ struct Slide {
 
 enum Kind {
     Volume,
-    Brightness { laptop: bool, external: bool },
-    Video { width_mm: f64 },
-    Keys { keys: KeyPair, steps: Steps },
-    Track { steps: Steps, done: bool },
-    Scroll { horizontal: bool, steps: Steps },
-    Zoom { steps: Steps },
+    Brightness {
+        laptop: bool,
+        external: bool,
+    },
+    Video {
+        width_mm: f64,
+    },
+    Keys {
+        keys: KeyPair,
+        steps: Steps,
+    },
+    Track {
+        steps: Steps,
+        done: bool,
+    },
+    Scroll {
+        horizontal: bool,
+        steps: Steps,
+    },
+    Zoom {
+        steps: Steps,
+    },
     Windows,
-    LiveWindows { steps: Steps },
+    /// Where the finger is and which card is chosen, in cards from the first.
+    LiveWindows {
+        finger: f64,
+        chosen: i64,
+    },
 }
 
 struct KeyPair {
@@ -188,7 +208,8 @@ impl Actions {
                     .get_or_insert_with(|| live_switcher::Switcher::start(previews.clone()))
                     .open();
                 Kind::LiveWindows {
-                    steps: Steps::new(WINDOW_MM),
+                    finger: 0.0,
+                    chosen: 0,
                 }
             }
             Action::Windows => {
@@ -267,12 +288,14 @@ impl Actions {
                 }
             }
             Kind::Windows => self.switcher.add((mm / WINDOW_MM) as f32),
-            Kind::LiveWindows { steps } => {
-                let count = steps.take(mm);
-                if let Some(switcher) = &self.live_switcher {
-                    for _ in 0..count.unsigned_abs() {
-                        switcher.step(count.signum());
-                    }
+            Kind::LiveWindows { finger, chosen } => {
+                *finger += mm / WINDOW_MM;
+                let cards = switcher::cards_to_go(*finger - *chosen as f64);
+                *chosen += cards;
+                if cards != 0
+                    && let Some(switcher) = &self.live_switcher
+                {
+                    switcher.step(cards as i32);
                 }
             }
         }
