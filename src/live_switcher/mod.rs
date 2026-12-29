@@ -34,6 +34,7 @@ use crate::switcher::{
     title,
     windows::{self as open, Window},
 };
+use crate::theme;
 use draw::{Card, Painter, Picture, Target, Texture};
 use live::Live;
 
@@ -376,6 +377,8 @@ fn show(
         items[0].picture = Some(first);
     }
     let sizes: Vec<_> = items.iter().map(|i| i.size).collect();
+    // Without animations in Windows, everything is where it ends at once.
+    let moving = theme::wants_animation();
     let mut live: Option<Live> = None;
     let mut live_frames = 0;
 
@@ -473,10 +476,24 @@ fn show(
         slow += i32::from(passed > 0.025);
         // After a hiccup the row goes on from where it was, instead of jumping.
         let passed = passed.clamp(0.0005, 0.05);
-        row.advance(passed);
+        if moving {
+            row.advance(passed);
+        } else {
+            row.jump();
+        }
 
-        let opened = settle((now - start).as_secs_f32(), 15.0);
-        let ending = closing.as_ref().map_or(0.0, |c| (now - c.at).as_secs_f32());
+        let opened = if moving {
+            settle((now - start).as_secs_f32(), 15.0)
+        } else {
+            1.0
+        };
+        let ending = closing.as_ref().map_or(0.0, |c| {
+            if moving {
+                (now - c.at).as_secs_f32()
+            } else {
+                CLOSING
+            }
+        });
         let closed = if closing.is_some() {
             settle(ending, 21.0)
         } else {
@@ -488,10 +505,15 @@ fn show(
             screen: [screen.left as f32, screen.top as f32],
             scale,
             now,
+            moving,
             opened,
             closed,
             to: closing.as_ref().and_then(|c| c.to),
-            shutter: (SHUTTER / passed).min(1.3),
+            shutter: if moving {
+                (SHUTTER / passed).min(1.3)
+            } else {
+                0.0
+            },
         };
         painter.backdrop(&target, &behind, opened * (1.0 - closed));
         scene.draw(&items, arrange(&sizes, row.at, size), &mut previous);
@@ -557,6 +579,8 @@ struct Scene<'a> {
     screen: [f32; 2],
     scale: f32,
     now: Instant,
+    /// Whether Windows is set to show animations.
+    moving: bool,
     opened: f32,
     closed: f32,
     to: Option<i32>,
@@ -667,6 +691,7 @@ impl Scene<'_> {
         );
         let shown = item
             .since
+            .filter(|_| self.moving)
             .map_or(1.0, |since| settle((self.now - since).as_secs_f32(), 22.0));
         if item.picture.is_none() || shown < 0.99 {
             painter.card(self.target, &card);

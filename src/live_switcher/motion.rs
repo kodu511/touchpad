@@ -36,6 +36,12 @@ impl Row {
         }
     }
 
+    /// Goes to the chosen window at once.
+    pub fn jump(&mut self) {
+        self.at = self.target as f32;
+        self.speed = 0.0;
+    }
+
     pub fn advance(&mut self, seconds: f32) {
         // Small steps give the same movement at every screen refresh rate.
         let parts = (seconds / 0.002).ceil().max(1.0);
