@@ -148,9 +148,9 @@ extern "system" fn on_message(window: HWND, message: u32, a: WPARAM, b: LPARAM) 
 
 /// The screen that the overlay covers.
 #[derive(Clone, Copy)]
-struct Monitor {
-    area: RECT,
-    scale: f32,
+pub struct Monitor {
+    pub area: RECT,
+    pub scale: f32,
 }
 
 impl Monitor {
@@ -178,7 +178,7 @@ impl Monitor {
         })
     }
 
-    fn size(&self) -> (u32, u32) {
+    pub fn size(&self) -> (u32, u32) {
         let area = self.area;
         (
             (area.right - area.left).max(1) as u32,
@@ -215,6 +215,35 @@ impl Monitor {
         let (w, h) = self.size();
         picture_size(card_size((w as f32, h as f32), self.card(window).aspect))
     }
+}
+
+/// The open windows, and which one is in front. A demo on a fixed screen has
+/// only the windows there, and leaves the other screens alone.
+fn find_windows(fixed: Option<(i32, i32)>) -> (Vec<Window>, Option<usize>) {
+    let mut windows = open::list();
+    if fixed.is_some()
+        && let Ok(monitor) = Monitor::find(fixed, None)
+    {
+        windows.retain(|window| monitor.has(window));
+        let front = windows.iter().position(|window| !window.minimized);
+        return (windows, front);
+    }
+    let front = open::in_front(&windows);
+    (windows, front)
+}
+
+/// The open windows in the order of Alt+Tab, with the one in front first,
+/// whether there is one, and the screen to show them on. Both views use it.
+pub fn survey(fixed: Option<(i32, i32)>) -> Result<(Vec<Window>, bool, Monitor)> {
+    let (mut windows, front) = find_windows(fixed);
+    // The list is in order of use, but a window that stays on top of the others
+    // can come before the one in front.
+    if let Some(front) = front {
+        windows[..=front].rotate_right(1);
+    }
+    let from_front = front.is_some();
+    let monitor = Monitor::find(fixed, from_front.then(|| &windows[0]))?;
+    Ok((windows, from_front, monitor))
 }
 
 /// The picture of the window in front, taken when a finger landed.
@@ -422,27 +451,12 @@ impl Overlay {
         self.deck.as_mut().filter(|deck| !deck.closing)
     }
 
-    /// The open windows, and which one is in front. A demo on a fixed screen has
-    /// only the windows there, and leaves the other screens alone.
-    fn find_windows(&self) -> (Vec<Window>, Option<usize>) {
-        let mut windows = open::list();
-        if self.fixed.is_some()
-            && let Ok(monitor) = Monitor::find(self.fixed, None)
-        {
-            windows.retain(|window| monitor.has(window));
-            let front = windows.iter().position(|window| !window.minimized);
-            return (windows, front);
-        }
-        let front = open::in_front(&windows);
-        (windows, front)
-    }
-
     /// Takes the picture of the window in front, which is the slow part of `begin`.
     fn prepare(&mut self) {
         if self.deck.is_some() {
             return;
         }
-        let (windows, front) = self.find_windows();
+        let (windows, front) = find_windows(self.fixed);
         let front = front.map(|i| &windows[i]);
         if let Ok(monitor) = Monitor::find(self.fixed, front) {
             self.early = front
@@ -460,17 +474,10 @@ impl Overlay {
             self.close();
         }
         let early = self.early.take();
-        let (mut windows, front) = self.find_windows();
+        let (windows, from_front, monitor) = survey(self.fixed)?;
         if windows.is_empty() {
             return Ok(());
         }
-        // The list is in order of use, but a window that stays on top of the
-        // others can come before the one in front.
-        if let Some(front) = front {
-            windows[..=front].rotate_right(1);
-        }
-        let from_front = front.is_some();
-        let monitor = Monitor::find(self.fixed, from_front.then(|| &windows[0]))?;
         let renderer = self
             .renderer
             .insert(Renderer::new(Some(self.window), monitor.size())?);

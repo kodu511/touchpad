@@ -426,11 +426,11 @@ impl Drop for Ddb {
 }
 
 /// A bitmap in memory that Windows can draw on.
-pub(super) struct Dib {
-    pub(super) dc: HDC,
+pub struct Dib {
+    pub dc: HDC,
     /// Freed after `drop` has deleted the DC that uses it.
     _bitmap: Owned<HBITMAP>,
-    pub(super) pixels: *mut u32,
+    pub pixels: *mut u32,
     len: usize,
 }
 
@@ -438,7 +438,7 @@ pub(super) struct Dib {
 unsafe impl Send for Dib {}
 
 impl Dib {
-    pub(super) fn new(width: u32, height: u32) -> Option<Self> {
+    pub fn new(width: u32, height: u32) -> Option<Self> {
         let mut memory = null_mut();
         let info = bitmap_info(width as i32, height as i32);
         unsafe {
@@ -464,6 +464,17 @@ impl Dib {
             // Windows may still have drawing to do.
             let _ = GdiFlush();
             slice::from_raw_parts(self.pixels, self.len)
+        }
+    }
+
+    /// The pixels as bytes, blue, green, red and alpha, with every pixel solid.
+    /// GDI leaves the alpha without a meaning.
+    pub fn solid_bytes(&mut self) -> &[u8] {
+        unsafe {
+            let _ = GdiFlush();
+            let pixels = slice::from_raw_parts_mut(self.pixels, self.len);
+            pixels.iter_mut().for_each(|pixel| *pixel |= OPAQUE);
+            slice::from_raw_parts(self.pixels.cast(), self.len * 4)
         }
     }
 }
@@ -503,7 +514,7 @@ pub fn owner(window: isize) -> Option<(u32, u32)> {
 
 /// The size that fits into `limit` with the same shape, but never a larger one.
 
-pub(super) fn fit((width, height): (u32, u32), limit: (u32, u32)) -> (u32, u32) {
+pub fn fit((width, height): (u32, u32), limit: (u32, u32)) -> (u32, u32) {
     let (w, h) = (f64::from(width), f64::from(height));
     let scale = (f64::from(limit.0) / w)
         .min(f64::from(limit.1) / h)

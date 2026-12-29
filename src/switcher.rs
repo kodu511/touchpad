@@ -8,11 +8,11 @@ mod preview;
 pub mod previews;
 mod render;
 mod scene;
-mod title;
-mod windows;
+pub mod title;
+pub mod windows;
 
 pub use demo::{ARGUMENT, run as run_demo};
-pub use overlay::{Switcher, create_window};
+pub use overlay::{Switcher, create_window, survey};
 pub use windows::file_icon;
 
 /// Pixels with the alpha multiplied in, 0xAARRGGBB, rows from top to bottom.

@@ -15,6 +15,7 @@ use crate::level::Slider;
 use crate::live_switcher;
 use crate::media::Media;
 use crate::switcher::Switcher;
+use crate::switcher::previews::Shared;
 use crate::volume::Volume;
 
 /// How far the finger moves for each key press or wheel notch.
@@ -43,6 +44,8 @@ pub struct Actions {
     media: Media,
     switcher: Switcher,
     live_switcher: Option<live_switcher::Switcher>,
+    /// The small pictures that both views keep.
+    previews: Shared,
     bar: Bar,
     slide: Option<Slide>,
 }
@@ -86,6 +89,7 @@ impl Actions {
     pub fn new() -> Self {
         let bar = Bar::spawn();
         let show = |source| move |level| bar.level(source, level);
+        let previews = Shared::default();
         Self {
             volume: Slider::spawn("volume", Volume::open, show(Source::Volume)),
             laptop: Slider::spawn("brightness", Brightness::open, show(Source::Laptop)),
@@ -98,8 +102,9 @@ impl Actions {
                 move |position, length| bar.time(position, length),
                 move |forward| bar.no_track(forward),
             ),
-            switcher: Switcher::spawn(Default::default()),
+            switcher: Switcher::spawn(previews.clone()),
             live_switcher: None,
+            previews,
             bar,
             slide: None,
         }
@@ -111,8 +116,9 @@ impl Actions {
             return;
         }
         if config.live_switcher {
+            let previews = &self.previews;
             self.live_switcher
-                .get_or_insert_with(live_switcher::Switcher::start);
+                .get_or_insert_with(|| live_switcher::Switcher::start(previews.clone()));
         } else {
             self.switcher.prepare();
         }
@@ -177,8 +183,9 @@ impl Actions {
             Action::Zoom => Kind::Zoom { steps },
             Action::Windows if config.live_switcher => {
                 self.bar.begin(edge, None);
+                let previews = &self.previews;
                 self.live_switcher
-                    .get_or_insert_with(live_switcher::Switcher::start)
+                    .get_or_insert_with(|| live_switcher::Switcher::start(previews.clone()))
                     .open();
                 Kind::LiveWindows {
                     steps: Steps::new(WINDOW_MM),

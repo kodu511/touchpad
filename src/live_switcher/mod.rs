@@ -1,33 +1,37 @@
-//! The window switcher: a row of the open windows that the finger moves through.
+//! View 2 of the window switcher: a row of the open windows that the finger
+//! moves through, drawn on the GPU over the blurred desktop.
 
 pub(crate) mod draw;
 pub(crate) mod live;
 mod motion;
-pub(crate) mod windows;
 
 use std::{
     sync::{
         Arc,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         mpsc::{Receiver, RecvTimeoutError, Sender, channel, sync_channel},
     },
     thread,
     time::{Duration, Instant},
 };
 
-use ::windows::Win32::{
-    System::{
-        Com::{COINIT_MULTITHREADED, CoInitializeEx},
-        WinRT::{RO_INIT_MULTITHREADED, RoInitialize, RoUninitialize},
-    },
-    UI::HiDpi::GetDpiForSystem,
+use windows::Win32::{
+    Foundation::{HWND, RECT},
+    Graphics::Gdi::{BitBlt, CAPTUREBLT, GetDC, ReleaseDC, SRCCOPY},
+    System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize, RoUninitialize},
+    UI::WindowsAndMessaging::IsZoomed,
 };
 
-use self::windows::{Desktop, Picture, Screenshot, Window};
 use crate::live_switcher::motion::{
     Corners, Place, Row, arrange, card_size, mix, mix_corners, rectangle, settle,
 };
-use draw::{Card, Painter, Target, Texture};
+use crate::switcher::{
+    self,
+    previews::{self, Shared, Small},
+    title,
+    windows::{self as open, Window},
+};
+use draw::{Card, Painter, Picture, Target, Texture};
 use live::Live;
 
 #[derive(Debug)]
@@ -44,9 +48,9 @@ pub struct Switcher {
 }
 
 impl Switcher {
-    pub fn start() -> Self {
+    pub fn start(previews: Shared) -> Self {
         let (asks, inbox) = channel();
-        thread::spawn(move || run(&inbox));
+        thread::spawn(move || run(&inbox, &previews));
         Self { asks }
     }
 
@@ -66,32 +70,31 @@ impl Switcher {
         let _ = self.asks.send(Ask::Cancel);
     }
 }
-fn run(asks: &Receiver<Ask>) {
-    // The switcher uses WinRT for live frames and COM for the Windows shell.
+fn run(asks: &Receiver<Ask>, previews: &Shared) {
+    // The switcher uses WinRT for live frames.
     let initialized = unsafe { RoInitialize(RO_INIT_MULTITHREADED) }.is_ok();
-    run_switcher(asks);
+    run_switcher(asks, previews);
     if initialized {
         unsafe { RoUninitialize() };
     }
 }
 
-fn run_switcher(asks: &Receiver<Ask>) {
+fn run_switcher(asks: &Receiver<Ask>, previews: &Shared) {
     // Made ahead, so that the first press opens the switcher at once.
     let mut painter = Painter::new()
         .inspect_err(|e| eprintln!("switcher: {e}"))
         .ok();
-    let mut previews = Vec::new();
     let mut pending = Vec::new();
-    while !pending.is_empty() || wait_for_open(asks, &mut previews, painter.as_ref()) {
+    while !pending.is_empty() || wait_for_open(asks, previews) {
         if painter.is_none() {
             painter = Painter::new()
                 .inspect_err(|e| eprintln!("switcher: {e}"))
                 .ok();
         }
         if let Some(ready) = &painter {
-            if let Err(e) = show(ready, asks, &mut pending, &mut previews) {
+            if let Err(e) = show(ready, asks, &mut pending, previews) {
                 eprintln!("switcher: {e}");
-                previews.clear();
+                previews::lock(previews).clear();
                 painter = None; // the graphics driver may have restarted
             } else {
                 ready.idle();
@@ -102,13 +105,9 @@ fn run_switcher(asks: &Receiver<Ask>) {
 
 /// Sleep until the next use. While there are saved pictures, also release closed
 /// windows even if the user never opens the switcher again.
-fn wait_for_open(
-    asks: &Receiver<Ask>,
-    previews: &mut Vec<Preview>,
-    painter: Option<&Painter>,
-) -> bool {
+fn wait_for_open(asks: &Receiver<Ask>, previews: &Shared) -> bool {
     loop {
-        let next = if previews.is_empty() {
+        let next = if previews::lock(previews).is_empty() {
             asks.recv().map_err(|_| RecvTimeoutError::Disconnected)
         } else {
             asks.recv_timeout(Duration::from_millis(500))
@@ -117,174 +116,30 @@ fn wait_for_open(
             Ok(Ask::Open) => return true,
             Ok(_) => continue, // came just after the switcher closed
             Err(RecvTimeoutError::Disconnected) => return false,
-            Err(RecvTimeoutError::Timeout) => {
-                let count = previews.len();
-                previews.retain(|p| windows::owner(p.id) == Some(p.owner));
-                if previews.len() != count
-                    && let Some(painter) = painter
-                {
-                    painter.idle();
-                }
-            }
+            Err(RecvTimeoutError::Timeout) => previews::lock(previews).prune(open::owner),
         }
-    }
-}
-
-/// One picture per open window. Match the owner too, since Windows can reuse a handle.
-struct Preview {
-    id: isize,
-    owner: (u32, u32),
-    picture: Texture,
-}
-
-fn take_preview(previews: &mut Vec<Preview>, window: &Window) -> Option<Texture> {
-    let index = previews
-        .iter()
-        .position(|p| p.id == window.id && p.owner == window.owner)?;
-    Some(previews.swap_remove(index).picture)
-}
-
-#[cfg(test)]
-#[test]
-fn minimized_preview() {
-    let painter = Painter::new().unwrap();
-    let mut window = Window {
-        id: 1,
-        owner: (12, 14),
-        title: String::from("Test"),
-        minimized: false,
-        maximized: false,
-        area: windows::Area::default(),
-    };
-    let screen = windows::Area {
-        left: -100,
-        top: 0,
-        width: 1920,
-        height: 1080,
-    };
-    let front = windows::Area {
-        left: 0,
-        top: 0,
-        width: 1600,
-        height: 900,
-    };
-    let (_, picture) = painter
-        .screen(screen, &vec![255; 1920 * 1080 * 4], Some(front))
-        .unwrap();
-    let picture = picture.unwrap();
-    assert_eq!([picture.width, picture.height], [1600.0, 900.0]);
-    let mut previews = Vec::new();
-    assert!(take_preview(&mut previews, &window).is_none());
-    // Twelve windows exceed the former 16 MiB limit.
-    let other_pictures = (2..=12).map(|_| {
-        painter
-            .upload(&Picture {
-                width: 960,
-                height: 540,
-                pixels: vec![255; 960 * 540 * 4],
-            })
-            .unwrap()
-    });
-    let items = std::iter::once(picture)
-        .chain(other_pictures)
-        .zip(1..)
-        .map(|(picture, id)| Item {
-            window: Window {
-                id,
-                ..window.clone()
-            },
-            size: [800.0, 450.0],
-            picture: Some(picture),
-            since: None,
-            icon: None,
-            title: None,
-        })
-        .collect();
-    remember(items, &mut previews);
-    window.minimized = true;
-    assert!(windows::photograph(&window).is_none());
-    assert!(
-        take_preview(
-            &mut previews,
-            &Window {
-                owner: (15, 16),
-                ..window.clone()
-            }
-        )
-        .is_none()
-    );
-    let saved = take_preview(&mut previews, &window).unwrap();
-    assert_eq!([saved.width, saved.height], [1600.0, 900.0]);
-    for id in (2..=12).rev() {
-        window.id = id;
-        assert!(take_preview(&mut previews, &window).is_some());
-    }
-}
-
-#[test]
-fn closed_window_releases_only_its_preview_while_idle() {
-    let painter = Painter::new().unwrap();
-    let area = windows::Area {
-        width: 32,
-        height: 32,
-        ..Default::default()
-    };
-    let still_open = Target::new(&painter, area).unwrap();
-    let closing = Target::new(&painter, area).unwrap();
-    let mut previews = [still_open.id(), closing.id()]
-        .into_iter()
-        .map(|id| Preview {
-            id,
-            owner: windows::owner(id).unwrap(),
-            picture: painter
-                .upload(&Picture {
-                    width: 1,
-                    height: 1,
-                    pixels: vec![255; 4],
-                })
-                .unwrap(),
-        })
-        .collect();
-    drop(closing);
-    let (send, asks) = channel();
-    let wake = thread::spawn(move || {
-        thread::sleep(Duration::from_millis(750));
-        send.send(Ask::Open).unwrap();
-    });
-    assert!(wait_for_open(&asks, &mut previews, Some(&painter)));
-    wake.join().unwrap();
-    assert_eq!(previews.len(), 1);
-    assert_eq!(previews[0].id, still_open.id());
-}
-
-fn remember(items: Vec<Item>, previews: &mut Vec<Preview>) {
-    for item in items {
-        let Some(picture) = item.picture else {
-            continue;
-        };
-        previews.push(Preview {
-            id: item.window.id,
-            owner: item.window.owner,
-            picture,
-        });
     }
 }
 
 /// A window in the row.
 struct Item {
     window: Window,
+    maximized: bool,
     size: [f32; 2],
     picture: Option<Texture>,
     /// When the picture arrived. It fades in over the icon.
     since: Option<Instant>,
     icon: Option<Texture>,
+    /// The icon and the name of the window.
     title: Option<Texture>,
+    /// A small copy of a new picture, to keep for when the window is minimized.
+    keep: Option<Small>,
 }
 
 enum Found {
     Icon(Picture),
     Title(Picture),
-    Photo(windows::Photo),
+    Photo(Picture, Option<Small>),
 }
 
 /// How long the camera's shutter stays open. Longer gives more blur.
@@ -296,52 +151,130 @@ const UNUSED: Duration = Duration::from_secs(20);
 const CLOSING: f32 = 0.34;
 const FADE_FROM: f32 = 0.22;
 
+/// What the threads that get the pictures send, and a way to stop them.
+struct Gathering {
+    found: Receiver<(usize, Found)>,
+    stop: Arc<AtomicBool>,
+}
+
+impl Drop for Gathering {
+    /// The switcher closed, so the rest is not needed.
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
+}
+
 /// Gets pictures, icons and titles on other threads, nearest window first.
-fn gather(
-    windows: &[Window],
-    have_first: bool,
-    scale: f32,
-    widest: i32,
-) -> Receiver<(usize, Found)> {
+fn gather(windows: &[Window], scale: f32, screen: (u32, u32)) -> Gathering {
     // A burst of captures must not queue a full-sized bitmap for every open window.
     let (send, found) = sync_channel(2);
+    let stop = Arc::new(AtomicBool::new(false));
     let windows: Arc<[Window]> = windows.into();
-    let small = |size: f32| (size * scale) as i32;
-    let (icon_size, title_size) = (small(96.0), small(19.0));
+    let icon_size = (96.0 * scale) as u32;
     {
-        let (send, windows) = (send.clone(), windows.clone());
+        let (send, windows, stop) = (send.clone(), windows.clone(), stop.clone());
         thread::spawn(move || {
             for (i, window) in windows.iter().enumerate() {
-                if let Some(title) = windows::write(&window.title, title_size, widest) {
-                    let _ = send.send((i, Found::Title(title)));
+                if stop.load(Ordering::Relaxed) {
+                    return;
                 }
-            }
-            let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
-            for (i, window) in windows.iter().enumerate() {
-                if let Some(icon) = windows::icon(window, icon_size) {
-                    let _ = send.send((i, Found::Icon(icon)));
+                let icon = open::icon(window, icon_size);
+                let title = title::draw(&window.title, icon.as_ref(), screen.0, scale);
+                let found = [
+                    Some(Found::Title(straight(&title))),
+                    icon.map(|icon| Found::Icon(straight(&icon))),
+                ];
+                for found in found.into_iter().flatten() {
+                    if send.send((i, found)).is_err() {
+                        return;
+                    }
                 }
             }
         });
     }
-    let next = Arc::new(AtomicUsize::new(usize::from(have_first)));
+    let next = Arc::new(AtomicUsize::new(0));
     // Several at once, so that one slow program does not hold up the rest.
     for _ in 0..3 {
-        let (send, windows, next) = (send.clone(), windows.clone(), next.clone());
+        let (send, windows, next, stop) =
+            (send.clone(), windows.clone(), next.clone(), stop.clone());
         thread::spawn(move || {
-            while let Some((i, window)) = {
+            while !stop.load(Ordering::Relaxed) {
                 let i = next.fetch_add(1, Ordering::Relaxed);
-                windows.get(i).map(|w| (i, w))
-            } {
-                if let Some(photo) = windows::photograph(window)
-                    && send.send((i, Found::Photo(photo))).is_err()
+                let Some(window) = windows.get(i) else {
+                    return;
+                };
+                let photo = open::picture(window, screen, |width, height, pixels| {
+                    let pixels: Vec<u8> = pixels
+                        .iter()
+                        .flat_map(|&pixel| (pixel | 0xFF00_0000).to_le_bytes())
+                        .collect();
+                    let small = Small::shrink(width, height, 4, &pixels);
+                    let photo = Picture {
+                        width,
+                        height,
+                        pixels,
+                    };
+                    (photo, small)
+                });
+                if let Some((photo, small)) = photo
+                    && send.send((i, Found::Photo(photo, small))).is_err()
                 {
                     return; // the switcher closed
                 }
             }
         });
     }
-    found
+    Gathering { found, stop }
+}
+
+/// A picture for the graphics card, which wants colours that are not multiplied
+/// by their alpha yet.
+fn straight(picture: &switcher::Picture) -> Picture {
+    let pixels = picture.pixels.iter().flat_map(|&pixel| {
+        let [b, g, r, a] = pixel.to_le_bytes();
+        let undo = |colour: u8| {
+            (u32::from(colour) * 255 + u32::from(a) / 2)
+                .checked_div(u32::from(a))
+                .map_or(0, |colour| colour.min(255) as u8)
+        };
+        [undo(b), undo(g), undo(r), a]
+    });
+    Picture {
+        width: picture.width,
+        height: picture.height,
+        pixels: pixels.collect(),
+    }
+}
+
+/// The screen as it is now, with every pixel solid.
+fn screenshot(area: RECT) -> Option<open::Dib> {
+    let (width, height) = (area.right - area.left, area.bottom - area.top);
+    let shot = open::Dib::new(width as u32, height as u32)?;
+    unsafe {
+        let screen = GetDC(None);
+        let copied = BitBlt(
+            shot.dc,
+            0,
+            0,
+            width,
+            height,
+            Some(screen),
+            area.left,
+            area.top,
+            SRCCOPY | CAPTUREBLT,
+        );
+        ReleaseDC(None, screen);
+        copied.ok()?;
+    }
+    Some(shot)
+}
+
+/// Whether all of a window is on a screen, give or take a pixel.
+fn is_inside(window: RECT, screen: RECT) -> bool {
+    window.left >= screen.left - 1
+        && window.top >= screen.top - 1
+        && window.right <= screen.right + 1
+        && window.bottom <= screen.bottom + 1
 }
 
 /// The end of the switcher: which window grows back to its real place.
@@ -354,40 +287,68 @@ fn show(
     painter: &Painter,
     asks: &Receiver<Ask>,
     pending: &mut Vec<Ask>,
-    previews: &mut Vec<Preview>,
+    previews: &Shared,
 ) -> Result<(), String> {
     let queued = std::mem::take(pending);
     let text = |e: ::windows::core::Error| e.to_string();
     let pressed = Instant::now();
-    let Desktop {
-        windows,
-        in_front,
-        screen,
-    } = windows::look();
-    // A window can temporarily disappear from the row, for example on another desktop.
-    previews.retain(|p| windows::owner(p.id) == Some(p.owner));
+    let (windows, from_front, monitor) =
+        switcher::survey(crate::display::test_point()).map_err(text)?;
+    previews::lock(previews).prune(open::owner);
     if windows.is_empty() {
         eprintln!("switcher: no windows are open");
         return Ok(());
     }
-    let shot = Screenshot::take(screen).ok_or("could not copy the screen")?;
-    let front = (in_front && windows[0].area.is_inside(&screen, 1)).then_some(windows[0].area);
-    let (behind, first) = painter.screen(screen, shot.pixels(), front).map_err(text)?;
+    let screen = monitor.area;
+    let mut shot = screenshot(screen).ok_or("could not copy the screen")?;
+    // What the screen shows where a window blocks capture is what is behind it,
+    // so that part must not become the window's picture.
+    let front = (from_front
+        && !windows[0].minimized
+        && is_inside(windows[0].frame, screen)
+        && open::can_capture(windows[0].handle))
+    .then(|| windows[0].frame);
+    let (behind, first) = painter
+        .screen(screen, shot.solid_bytes(), front)
+        .map_err(text)?;
     drop(shot);
     let mut target = Target::new(painter, screen).map_err(text)?;
     let size = target.size;
-    let scale = unsafe { GetDpiForSystem() } as f32 / 96.0;
+    let scale = monitor.scale;
 
-    let found = gather(&windows, first.is_some(), scale, (size[0] * 0.45) as i32);
+    let gathering = gather(&windows, scale, monitor.size());
+    let has_first = first.is_some();
     let mut items: Vec<Item> = windows
         .into_iter()
-        .map(|window| Item {
-            size: card_size([window.area.width as f32, window.area.height as f32], size),
-            picture: take_preview(previews, &window),
-            window,
-            since: None,
-            icon: None,
-            title: None,
+        .map(|window| {
+            let frame = window.frame;
+            let shape = [
+                (frame.right - frame.left) as f32,
+                (frame.bottom - frame.top) as f32,
+            ];
+            // Only a minimized window needs a kept picture.
+            let kept = window
+                .minimized
+                .then(|| previews::of(previews, window.handle));
+            let picture = kept.flatten().and_then(|kept| {
+                painter
+                    .upload(&straight(&switcher::Picture {
+                        width: kept.width,
+                        height: kept.height,
+                        pixels: kept.pixels(),
+                    }))
+                    .ok()
+            });
+            Item {
+                maximized: unsafe { IsZoomed(HWND(window.handle as _)) }.as_bool(),
+                size: card_size(shape, size),
+                picture,
+                window,
+                since: None,
+                icon: None,
+                title: None,
+                keep: None,
+            }
         })
         .collect();
     if let Some(first) = first {
@@ -423,42 +384,55 @@ fn show(
                 Ask::Pick => {
                     live = None;
                     let chosen = row.chosen();
-                    let window = &items[chosen].window;
-                    // It comes to the front behind the switcher, so it is there when the switcher is gone.
-                    let done = windows::bring_to_front(window);
-                    eprintln!(
-                        "switcher: chose {} of {}, in front: {done}",
-                        chosen + 1,
-                        items.len()
-                    );
+                    eprintln!("switcher: chose {} of {}", chosen + 1, items.len());
+                    // Lifting on the window in front changes nothing.
+                    if chosen != 0 || !from_front {
+                        // It comes to the front behind the switcher, on another
+                        // thread because Windows can take a moment.
+                        let window = items[chosen].window.clone();
+                        thread::spawn(move || {
+                            if !open::activate(&window) {
+                                eprintln!("The chosen window did not come to the front.");
+                            }
+                        });
+                    }
                     closing = Some(Closing {
                         at: now,
                         to: Some(row.target),
                     });
                 }
-                Ask::Cancel => closing = Some(cancel(&mut row, in_front, now)),
+                Ask::Cancel => closing = Some(cancel(&mut row, from_front, now)),
             }
         }
         if (target.clicked() || now - last_used > UNUSED) && closing.is_none() {
-            closing = Some(cancel(&mut row, in_front, now));
+            closing = Some(cancel(&mut row, from_front, now));
         }
         // One at a time, as a large picture takes a good part of a frame.
-        if let Ok((i, found)) = found.try_recv() {
+        if let Ok((i, found)) = gathering.found.try_recv() {
             let item = &mut items[i];
             match found {
                 Found::Icon(p) => item.icon = painter.upload(&p).ok(),
                 Found::Title(p) => item.title = painter.upload(&p).ok(),
-                Found::Photo(_) if i == 0 && live_frames > 0 => {}
-                Found::Photo(p) => {
-                    let first = item.picture.is_none();
-                    if painter.photo(&p, &mut item.picture).is_ok() && first {
-                        item.since = Some(now);
+                Found::Photo(p, small) => {
+                    item.keep = small;
+                    // The first card already shows the screen, or live frames.
+                    if i != 0 || (!has_first && live_frames == 0) {
+                        let first = item.picture.is_none();
+                        if painter.photo(&p, &mut item.picture).is_ok() && first {
+                            item.since = Some(now);
+                        }
                     }
                 }
             }
         }
         if closing.is_some() {
             live = None;
+        } else if live.is_some() && !open::can_capture(items[0].window.handle) {
+            // It blocks capture now, so no older picture of it may stay.
+            live = None;
+            items[0].picture = None;
+            items[0].keep = None;
+            previews::lock(previews).forget(items[0].window.handle);
         } else if let Some(source) = &mut live {
             match source.update(painter, &mut items[0].picture) {
                 Ok(true) => live_frames += 1,
@@ -510,8 +484,12 @@ fn show(
                 pressed.elapsed().as_millis()
             );
             // Show the desktop crop before Windows initializes the capture session.
-            if closing.is_none() && in_front && !items[0].window.minimized {
-                live = Live::start(&painter.device, items[0].window.id)
+            if closing.is_none()
+                && from_front
+                && !items[0].window.minimized
+                && open::can_capture(items[0].window.handle)
+            {
+                live = Live::start(&painter.device, items[0].window.handle)
                     .inspect_err(|e| eprintln!("switcher: live preview unavailable: {e}"))
                     .ok()
                     .flatten();
@@ -525,7 +503,9 @@ fn show(
                 items.iter().filter(|i| i.title.is_some()).count(),
                 target.can_fade()
             );
-            remember(items, previews);
+            for item in items {
+                previews::keep(previews, item.window.handle, item.keep);
+            }
             return Ok(());
         }
     }
@@ -585,12 +565,12 @@ impl Scene<'_> {
 
     fn item(&self, item: &Item, place: Place, history: &mut Option<(i32, Corners)>) {
         let [width, _] = self.target.size;
-        let area = item.window.area;
+        let frame = item.window.frame;
         let real = rectangle(
-            area.left as f32 - self.screen[0],
-            area.top as f32 - self.screen[1],
-            area.width as f32,
-            area.height as f32,
+            frame.left as f32 - self.screen[0],
+            frame.top as f32 - self.screen[1],
+            (frame.right - frame.left) as f32,
+            (frame.bottom - frame.top) as f32,
         );
         let side = place.offset.clamp(-1.0, 1.0);
         // The window in front shrinks into the row. The others come in from the side.
@@ -631,11 +611,7 @@ impl Scene<'_> {
             mix_corners(corners, last, self.shutter)
         };
         // Maximized windows have square corners.
-        let radius = if item.window.maximized {
-            8.0 * row_part
-        } else {
-            8.0
-        } * self.scale;
+        let radius = if item.maximized { 8.0 * row_part } else { 8.0 } * self.scale;
         // How wide the card really is now, for its corners and edge.
         let wide = |c: &Corners| {
             (
@@ -724,35 +700,24 @@ impl Scene<'_> {
         let Some(title) = &item.title else { return };
         let middle = |c: &Corners| (c[0][0] + c[1][0] + c[2][0] + c[3][0]) / 4.0;
         let (now, before) = (middle(&card.corners), middle(&card.before));
-        let icon = if item.icon.is_some() {
-            24.0 * self.scale
-        } else {
-            0.0
-        };
-        let gap = icon * 0.42;
         // Whole pixels keep letters sharp while the row rests.
-        let left = (now - (icon + gap + title.width) / 2.0).round();
+        let left = (now - title.width / 2.0).round();
         let line = (card.corners[3][1].max(card.corners[2][1]) + 34.0 * self.scale).round();
-        let put = |x: f32, w: f32, h: f32, texture| {
-            let corners = rectangle(x, (line - h / 2.0).round(), w, h);
-            self.painter.card(
-                self.target,
-                &Card {
-                    corners,
-                    before: slide_by(corners, before - now),
-                    size: [w, h],
-                    radius: 0.0,
-                    alpha,
-                    light: 1.0,
-                    edge: 0.0,
-                    texture: Some(texture),
-                },
-            );
-        };
-        if let Some(picture) = &item.icon {
-            put(left, icon, icon, picture);
-        }
-        put(left + icon + gap, title.width, title.height, title);
+        let top = (line - title.height / 2.0).round();
+        let corners = rectangle(left, top, title.width, title.height);
+        self.painter.card(
+            self.target,
+            &Card {
+                corners,
+                before: slide_by(corners, before - now),
+                size: [title.width, title.height],
+                radius: 0.0,
+                alpha,
+                light: 1.0,
+                edge: 0.0,
+                texture: Some(title),
+            },
+        );
     }
 }
 

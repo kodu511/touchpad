@@ -4,7 +4,7 @@ use std::mem::size_of;
 
 use ::windows::{
     Win32::{
-        Foundation::{HMODULE, HWND, LPARAM, LRESULT, WPARAM},
+        Foundation::{HMODULE, HWND, LPARAM, LRESULT, RECT, WPARAM},
         Graphics::{
             Direct3D::{
                 D3D_DRIVER_TYPE, D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP,
@@ -40,7 +40,6 @@ use ::windows::{
     core::{Interface, PCSTR, Result, s, w},
 };
 
-use super::windows::{Area, Picture};
 use crate::live_switcher::motion::{Corners, Matrix, mix_corners, screen_to_card};
 
 const SHADERS: &str = include_str!("card.hlsl");
@@ -63,6 +62,13 @@ struct Settings {
     soft: f32,
     light: f32,
     color: [f32; 4],
+}
+
+/// A picture with four bytes for each pixel: blue, green, red and how solid it is.
+pub struct Picture {
+    pub width: u32,
+    pub height: u32,
+    pub pixels: Vec<u8>,
 }
 
 /// A picture on the graphics card, with smaller copies of itself.
@@ -256,24 +262,14 @@ impl Painter {
 
     /// Keep the original pixels for the expansion. Refresh a matching texture
     /// in place so that opening the row again doesn't allocate a second copy.
-    pub(super) fn photo(
-        &self,
-        photo: &super::windows::Photo,
-        picture: &mut Option<Texture>,
-    ) -> Result<()> {
+    pub(super) fn photo(&self, photo: &Picture, picture: &mut Option<Texture>) -> Result<()> {
         if let Some(full) = picture.as_ref()
             && full.width == photo.width as f32
             && full.height == photo.height as f32
         {
-            return update(&self.context, full, photo.pixels());
+            return update(&self.context, full, &photo.pixels);
         }
-        *picture = Some(upload(
-            &self.device,
-            &self.context,
-            photo.width,
-            photo.height,
-            photo.pixels(),
-        )?);
+        *picture = Some(self.upload(photo)?);
         Ok(())
     }
 
@@ -281,15 +277,16 @@ impl Painter {
     /// window on the GPU. Neither needs a second full-sized bitmap in RAM.
     pub(super) fn screen(
         &self,
-        area: Area,
+        area: RECT,
         pixels: &[u8],
-        front: Option<Area>,
+        front: Option<RECT>,
     ) -> Result<(Texture, Option<Texture>)> {
+        let (width, height) = (area.right - area.left, area.bottom - area.top);
         let behind = upload(
             &self.device,
             &self.context,
-            area.width as u32,
-            area.height as u32,
+            width as u32,
+            height as u32,
             pixels,
         )?;
         let Some(front) = front else {
@@ -297,8 +294,8 @@ impl Painter {
         };
         let left = (front.left - area.left).max(0) as u32;
         let top = (front.top - area.top).max(0) as u32;
-        let right = (front.left + front.width - area.left).min(area.width) as u32;
-        let bottom = (front.top + front.height - area.top).min(area.height) as u32;
+        let right = (front.right - area.left).min(width) as u32;
+        let bottom = (front.bottom - area.top).min(height) as u32;
         if right <= left || bottom <= top {
             return Ok((behind, None));
         }
@@ -636,13 +633,8 @@ unsafe extern "system" fn respond(
 }
 
 impl Target {
-    #[cfg(test)]
-    pub(super) fn id(&self) -> isize {
-        self.window.0 as isize
-    }
-
     /// Makes the window. It shows with the first picture.
-    pub fn new(painter: &Painter, area: Area) -> Result<Self> {
+    pub fn new(painter: &Painter, area: RECT) -> Result<Self> {
         unsafe {
             let program = GetModuleHandleW(None)?.into();
             let class = WNDCLASSEXW {
@@ -660,8 +652,8 @@ impl Target {
                 WS_POPUP,
                 area.left,
                 area.top,
-                area.width,
-                area.height,
+                area.right - area.left,
+                area.bottom - area.top,
                 None,
                 None,
                 Some(program),
@@ -673,14 +665,15 @@ impl Target {
         }
     }
 
-    unsafe fn fill(painter: &Painter, window: HWND, area: Area) -> Result<Self> {
+    unsafe fn fill(painter: &Painter, window: HWND, area: RECT) -> Result<Self> {
+        let (width, height) = (area.right - area.left, area.bottom - area.top);
         unsafe {
             let dxgi: IDXGIDevice1 = painter.device.cast()?;
             dxgi.SetMaximumFrameLatency(1)?; // less delay between the stick and the screen
             let factory: IDXGIFactory2 = dxgi.GetAdapter()?.GetParent()?;
             let shape = DXGI_SWAP_CHAIN_DESC1 {
-                Width: area.width as u32,
-                Height: area.height as u32,
+                Width: width as u32,
+                Height: height as u32,
                 Format: DXGI_FORMAT_B8G8R8A8_UNORM,
                 SampleDesc: DXGI_SAMPLE_DESC {
                     Count: 1,
@@ -732,7 +725,7 @@ impl Target {
                 chain,
                 view: made(view),
                 fader,
-                size: [area.width as f32, area.height as f32],
+                size: [width as f32, height as f32],
                 shown: false,
             })
         }
