@@ -67,6 +67,8 @@ impl Live {
             size,
         };
         let _ = live.session.SetIsCursorCaptureEnabled(false);
+        // No yellow border around the window. Older Windows cannot turn it off.
+        let _ = live.session.SetIsBorderRequired(false);
         live.session.StartCapture()?;
         Ok(Some(live))
     }
