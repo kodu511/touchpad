@@ -3,8 +3,9 @@
 
 mod demo;
 mod loader;
-mod preview;
 mod overlay;
+mod preview;
+pub mod previews;
 mod render;
 mod scene;
 mod title;

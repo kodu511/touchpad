@@ -31,7 +31,7 @@ pub fn run(options: &[String]) {
         let (x, y) = option.split_once(',')?;
         Some((x.parse().ok()?, y.parse().ok()?))
     });
-    let switcher = Switcher::spawn_at(point);
+    let switcher = Switcher::spawn_at(point, Default::default());
     switcher.prepare();
     thread::sleep(Duration::from_millis(80));
     switcher.begin();

@@ -14,6 +14,7 @@ use std::ops::Range;
 use windows::Win32::Foundation::HWND;
 use windows::core::Result;
 
+use super::previews::{self, Small};
 use super::{CardView, Frame, Picture};
 use crate::matrix::adjugate;
 use screen::Screen;
@@ -138,6 +139,15 @@ impl Texture {
             levels.push(std::sync::Arc::new(prev.half()));
         }
         Some(Self { levels, detail })
+    }
+
+    /// A copy to keep for later, from the sharpest level that is small enough.
+    pub(super) fn small(&self) -> Option<Small> {
+        let small = |level: &&std::sync::Arc<BgrLevel>| {
+            level.width <= previews::MOST.0 && level.height <= previews::MOST.1
+        };
+        let level = self.levels.iter().find(small).or(self.levels.last())?;
+        Small::shrink(level.width, level.height, 3, &level.bytes)
     }
 
     /// Frees the levels that are sharper than needed.

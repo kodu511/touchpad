@@ -697,10 +697,7 @@ pub fn write(text: &str, size: i32, widest: i32) -> Option<Picture> {
                 canvas.drawing.dc,
                 ::windows::Win32::Foundation::COLORREF(0xFFFFFF),
             );
-            SetBkColor(
-                canvas.drawing.dc,
-                ::windows::Win32::Foundation::COLORREF(0),
-            );
+            SetBkColor(canvas.drawing.dc, ::windows::Win32::Foundation::COLORREF(0));
             DrawTextW(canvas.drawing.dc, &mut text, &mut area, flags);
             SelectObject(canvas.drawing.dc, before);
         }

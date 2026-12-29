@@ -98,7 +98,7 @@ impl Actions {
                 move |position, length| bar.time(position, length),
                 move |forward| bar.no_track(forward),
             ),
-            switcher: Switcher::spawn(),
+            switcher: Switcher::spawn(Default::default()),
             live_switcher: None,
             bar,
             slide: None,

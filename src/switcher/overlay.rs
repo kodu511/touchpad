@@ -1,7 +1,6 @@
 //! The thread that shows the deck. It owns the window over the screen, and turns
 //! a slide into the motion of the deck.
 
-use std::collections::HashMap;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -14,12 +13,12 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{PCWSTR, Result, w};
 
 use super::Place;
-use super::loader::{Loaded, Loader, NO_PICTURE, picture_size};
+use super::loader::{COARSEST, Loaded, Loader, NO_PICTURE, picture_size};
 use super::preview::{Live, Preview};
+use super::previews::{self, Shared};
 use super::render::{Renderer, Texture};
 use super::scene::{Card, Scene, card_size};
 use super::windows::{self as open, Window};
-use crate::live_switcher::windows::owner;
 use crate::{display, theme};
 
 /// Wakes the thread after a command or a picture was sent.
@@ -53,19 +52,19 @@ pub struct Switcher {
 
 impl Switcher {
     /// Starts the thread. It draws nothing yet.
-    pub fn spawn() -> Self {
-        Self::spawn_at(display::test_point())
+    pub fn spawn(previews: Shared) -> Self {
+        Self::spawn_at(display::test_point(), previews)
     }
 
     /// Like `spawn`, but always on the screen that has this point.
-    pub(super) fn spawn_at(point: Option<(i32, i32)>) -> Self {
+    pub(super) fn spawn_at(point: Option<(i32, i32)>, previews: Shared) -> Self {
         let (commands, received) = mpsc::channel();
         let (ready, window) = mpsc::channel();
         thread::spawn(
             move || match create_window(w!("TouchpadSwitcher"), Some(on_message)) {
                 Ok(window) => {
                     let _ = ready.send(window.0 as isize);
-                    Overlay::new(window, received, point).run();
+                    Overlay::new(window, received, point, previews).run();
                 }
                 Err(e) => eprintln!("The window switcher is not available: {e}"),
             },
@@ -274,12 +273,16 @@ struct Overlay {
     renderer: Option<Renderer>,
     early: Option<Early>,
     deck: Option<Deck>,
-    /// Last picture per window, guarded against recycled handles.
-    previews: HashMap<isize, ((u32, u32), Texture)>,
+    previews: Shared,
 }
 
 impl Overlay {
-    fn new(window: HWND, commands: Receiver<Command>, fixed: Option<(i32, i32)>) -> Self {
+    fn new(
+        window: HWND,
+        commands: Receiver<Command>,
+        fixed: Option<(i32, i32)>,
+        previews: Shared,
+    ) -> Self {
         Self {
             window,
             commands,
@@ -287,7 +290,7 @@ impl Overlay {
             renderer: None,
             early: None,
             deck: None,
-            previews: HashMap::new(),
+            previews,
         }
     }
 
@@ -338,9 +341,9 @@ impl Overlay {
 
     fn on_window_message(&mut self, message: &MSG) {
         if message.message == WM_TIMER && message.wParam.0 == PREVIEW_TIMER {
-            self.previews
-                .retain(|&id, (saved, _)| owner(id) == Some(*saved));
-            if self.previews.is_empty() {
+            let mut previews = previews::lock(&self.previews);
+            previews.prune(open::owner);
+            if previews.is_empty() {
                 let _ = unsafe { KillTimer(Some(self.window), PREVIEW_TIMER) };
             }
             return;
@@ -489,12 +492,11 @@ impl Overlay {
         if from_front && !windows[0].minimized {
             let early = early
                 .filter(|early| early.window == windows[0].handle && early.taken.elapsed() < FRESH)
+                // It may block capture since the picture was taken.
+                .filter(|early| open::can_capture(early.window))
                 .unwrap_or_else(|| Early::take(&windows[0], monitor.picture_size(&windows[0])));
             if let Ok(Some(picture)) = early.picture.recv_timeout(PATIENCE) {
-                if let Some(key) = owner(windows[0].handle) {
-                    self.previews
-                        .insert(windows[0].handle, (key, picture.clone()));
-                }
+                previews::keep(&self.previews, windows[0].handle, picture.small());
                 renderer.set_picture(0, picture);
                 scene.picture_arrived(0);
                 has_first = true;
@@ -514,15 +516,21 @@ impl Overlay {
             )?;
         }
         let sizes = windows.iter().map(|w| monitor.picture_size(w)).collect();
+        // Only a minimized window needs a kept picture. It is as coarse as the
+        // loader's smallest ones, so the loader leaves it as it is.
         let saved = windows
             .iter()
             .map(|window| {
-                let (key, picture) = self.previews.get(&window.handle)?;
-                (owner(window.handle) == Some(*key)).then(|| picture.clone())
+                let kept = window
+                    .minimized
+                    .then(|| previews::of(&self.previews, window.handle));
+                let kept = kept.flatten()?;
+                let size = (kept.width, kept.height);
+                Texture::new(size, &kept.pixels(), COARSEST)
             })
             .collect();
-        let live =
-            (from_front && !windows[0].minimized && open::can_capture(&windows[0])).then(|| {
+        let live = (from_front && !windows[0].minimized && open::can_capture(windows[0].handle))
+            .then(|| {
                 Preview::start(
                     windows[0].clone(),
                     monitor.picture_size(&windows[0]),
@@ -577,10 +585,8 @@ impl Overlay {
                 Loaded::Picture(0, _) if deck.has_live_frame => continue,
                 Loaded::Picture(index, picture) => {
                     let window = &deck.windows[index];
-                    if !window.minimized
-                        && let Some(key) = owner(window.handle)
-                    {
-                        self.previews.insert(window.handle, (key, picture.clone()));
+                    if !window.minimized {
+                        previews::keep(&self.previews, window.handle, picture.small());
                     }
                     // The user may have moved far away from the card meanwhile.
                     let wanted = deck.loader.wanted(index);
@@ -600,9 +606,7 @@ impl Overlay {
         match live {
             Some(Live::Picture(picture)) => {
                 deck.has_live_frame = true;
-                if let Some(key) = owner(id) {
-                    self.previews.insert(id, (key, picture.clone()));
-                }
+                previews::keep(&self.previews, id, picture.small());
                 let detail = deck.loader.wanted(0);
                 if detail != NO_PICTURE {
                     renderer.set_picture(0, picture);
@@ -612,7 +616,7 @@ impl Overlay {
                 }
             }
             Some(Live::Protected) => {
-                self.previews.remove(&id);
+                previews::lock(&self.previews).forget(id);
                 renderer.reduce_picture(0, NO_PICTURE);
                 deck.live = None;
                 deck.has_live_frame = true;
@@ -657,7 +661,7 @@ impl Overlay {
         let _ = unsafe { ShowWindow(self.window, SW_HIDE) };
         self.renderer = None;
         self.early = None;
-        if !self.previews.is_empty() {
+        if !previews::lock(&self.previews).is_empty() {
             unsafe { SetTimer(Some(self.window), PREVIEW_TIMER, 500, None) };
         }
         if let Some(Deck { report, .. }) = self.deck.take() {

@@ -23,7 +23,7 @@ const MOST_PIXELS: u32 = 1_100_000;
 /// middle of the deck.
 type Detail = u8;
 /// The smallest pictures, for cards far from the middle.
-const COARSEST: Detail = 2;
+pub const COARSEST: Detail = 2;
 pub const NO_PICTURE: Detail = Detail::MAX;
 
 pub enum Loaded {

@@ -97,7 +97,7 @@ pub fn picture<T>(
     if unsafe { IsIconic(hwnd) }.as_bool() || ask(hwnd, WM_NULL, 0, 200).is_none() {
         return None;
     }
-    if !can_capture(window) {
+    if !can_capture(window.handle) {
         return None;
     }
 
@@ -485,12 +485,23 @@ fn crop(window: RECT, visible: RECT) -> Option<RECT> {
     (part.left < part.right && part.top < part.bottom).then_some(part)
 }
 
-/// The size that fits into `limit` with the same shape, but never a larger one.
-pub(super) fn can_capture(window: &Window) -> bool {
+/// Whether a window lets its content be captured. False for a window that is
+/// gone.
+pub fn can_capture(window: isize) -> bool {
     let mut protection = 0;
-    unsafe { GetWindowDisplayAffinity(window.hwnd(), &mut protection) }.is_ok()
-        && protection == WDA_NONE.0
+    let found = unsafe { GetWindowDisplayAffinity(HWND(window as _), &mut protection) };
+    found.is_ok() && protection == WDA_NONE.0
 }
+
+/// The process and the thread that own a window, which tell windows apart when
+/// Windows gives the handle of a closed one to a new one.
+pub fn owner(window: isize) -> Option<(u32, u32)> {
+    let mut process = 0;
+    let thread = unsafe { GetWindowThreadProcessId(HWND(window as _), Some(&mut process)) };
+    (thread != 0).then_some((process, thread))
+}
+
+/// The size that fits into `limit` with the same shape, but never a larger one.
 
 pub(super) fn fit((width, height): (u32, u32), limit: (u32, u32)) -> (u32, u32) {
     let (w, h) = (f64::from(width), f64::from(height));
@@ -727,7 +738,8 @@ mod tests {
     };
     use windows::Win32::UI::Input::KeyboardAndMouse::SetActiveWindow;
     use windows::Win32::UI::WindowsAndMessaging::{
-        CreateIconIndirect, CreateWindowExW, DestroyWindow, SetWindowTextW, WS_POPUP, WS_VISIBLE,
+        CreateIconIndirect, CreateWindowExW, DestroyWindow, SetWindowDisplayAffinity,
+        SetWindowTextW, WDA_EXCLUDEFROMCAPTURE, WDA_MONITOR, WS_POPUP, WS_VISIBLE,
     };
     use windows::core::{HSTRING, PCWSTR, w};
 
@@ -740,6 +752,30 @@ mod tests {
             right,
             bottom,
         }
+    }
+
+    #[test]
+    fn a_window_that_blocks_capture_cannot_be_captured() {
+        // It is never shown, so it cannot take the focus.
+        let window = unsafe {
+            let (class, none) = (w!("Static"), WINDOW_EX_STYLE(0));
+            CreateWindowExW(
+                none, class, None, WS_POPUP, 0, 0, 9, 9, None, None, None, None,
+            )
+        }
+        .unwrap();
+        let handle = window.0 as isize;
+        assert!(can_capture(handle));
+        unsafe { SetWindowDisplayAffinity(window, WDA_EXCLUDEFROMCAPTURE) }.unwrap();
+        assert!(!can_capture(handle));
+        unsafe { SetWindowDisplayAffinity(window, WDA_MONITOR) }.unwrap();
+        assert!(!can_capture(handle));
+        unsafe { SetWindowDisplayAffinity(window, WDA_NONE) }.unwrap();
+        assert!(can_capture(handle));
+        assert!(owner(handle).is_some());
+        unsafe { DestroyWindow(window) }.unwrap();
+        assert!(!can_capture(handle));
+        assert_eq!(owner(handle), None);
     }
 
     #[test]

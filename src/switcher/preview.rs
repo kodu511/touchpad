@@ -35,7 +35,7 @@ impl Preview {
         thread::spawn(move || {
             loop {
                 thread::sleep(PAUSE);
-                let frame = if open::can_capture(&window) {
+                let frame = if open::can_capture(window.handle) {
                     open::picture(&window, limit, |w, h, pixels| {
                         Texture::new((w, h), pixels, 0)
                     })
