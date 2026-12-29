@@ -54,7 +54,7 @@ pub struct Switcher {
 impl Switcher {
     /// Starts the thread. It draws nothing yet.
     pub fn spawn() -> Self {
-        Self::spawn_at(None)
+        Self::spawn_at(display::test_point())
     }
 
     /// Like `spawn`, but always on the screen that has this point.
