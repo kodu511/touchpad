@@ -133,7 +133,7 @@ fn corners_opacity_and_shade_change_a_card() {
 fn a_card_without_a_picture_shows_the_icon_on_the_surface() {
     let mut renderer = Renderer::new(None, SIZE).unwrap();
     renderer.make_room(2);
-    renderer.set_icon(0, &flat(16, 16, 0xFF_00_00_FF));
+    renderer.set_icon(0, flat(16, 16, 0xFF_00_00_FF));
     let result = draw(&mut renderer, &card(|_| ()));
     assert_close(result.at(100, 60), 0xFF_00_00_FF, 1);
     assert_close(result.at(100, 31), 0xFF_3D_42_48, 2);
@@ -175,8 +175,8 @@ fn no_channel_is_larger_than_the_alpha() {
     let mut renderer = Renderer::new(None, (640, 400)).unwrap();
     renderer.make_room(5);
     set_picture(&mut renderer, 0, &noise(320, 200));
-    renderer.set_icon(1, &noise(48, 48));
-    renderer.set_title(0, &noise(100, 20));
+    renderer.set_icon(1, noise(48, 48));
+    renderer.set_title(0, noise(100, 20));
     let window = Card {
         place: None,
         aspect: 1.6,
@@ -200,7 +200,7 @@ fn no_channel_is_larger_than_the_alpha() {
 fn dots_and_titles_are_drawn_at_their_place() {
     let mut renderer = Renderer::new(None, SIZE).unwrap();
     renderer.make_room(1);
-    renderer.set_title(0, &flat(20, 10, RED));
+    renderer.set_title(0, flat(20, 10, RED));
     let dot = |x, lit| DotView {
         x,
         y: 20.5,
@@ -241,12 +241,12 @@ fn bad_input_is_ignored() {
     };
     for bad in [&flat(0, 0, 0), &flat(0, 9, 0), &flat(9, 0, 0), &short] {
         set_picture(&mut renderer, 0, bad);
-        renderer.set_icon(0, bad);
-        renderer.set_title(0, bad);
+        renderer.set_icon(0, bad.clone());
+        renderer.set_title(0, bad.clone());
     }
     set_picture(&mut renderer, 1, &good);
-    renderer.set_icon(usize::MAX, &good);
-    renderer.set_title(9, &good);
+    renderer.set_icon(usize::MAX, good.clone());
+    renderer.set_title(9, good.clone());
     let result = draw(&mut renderer, &card(|_| ()));
     assert_close(result.at(100, 60), RED, 1);
 }

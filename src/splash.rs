@@ -10,15 +10,12 @@ use std::{env, io, thread};
 
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::Graphics::Dwm::DwmFlush;
-use windows::Win32::Graphics::Gdi::{
-    GetMonitorInfoW, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint,
-};
-use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
+use windows::Win32::Graphics::Gdi::{MONITOR_DEFAULTTOPRIMARY, MonitorFromPoint};
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{PCWSTR, Result, w};
 
-use crate::canvas::{Align, Canvas, Rect, Style};
-use crate::{fonts, logo, settings, theme};
+use crate::canvas::{Align, Canvas, Style, rect};
+use crate::{display, fonts, logo, settings, theme};
 
 /// Shows this window instead of the app.
 pub const ARGUMENT: &str = "splash";
@@ -110,11 +107,6 @@ impl Splash {
         };
         // Stays out of the taskbar and Alt+Tab, and lets clicks through.
         let style = WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_TOPMOST;
-        let mut info = MONITORINFO {
-            cbSize: size_of::<MONITORINFO>() as u32,
-            ..Default::default()
-        };
-        let (mut dpi, mut unused) = (96, 96);
         unsafe {
             let point = point.unwrap_or_else(|| {
                 let mut cursor = POINT::default();
@@ -122,10 +114,8 @@ impl Splash {
                 cursor
             });
             let monitor = MonitorFromPoint(point, MONITOR_DEFAULTTOPRIMARY);
-            GetMonitorInfoW(monitor, &mut info).ok()?;
-            GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi, &mut unused)?;
-            let area = info.rcWork;
-            let scale = (dpi as f32 / 96.0)
+            let area = display::info(monitor)?.rcWork;
+            let scale = display::scale(monitor)?
                 .min((area.right - area.left) as f32 / WIDTH)
                 .min((area.bottom - area.top) as f32 / HEIGHT);
             let (w, h) = size(scale);
@@ -242,12 +232,7 @@ fn progress(time: f32, start: f32, length: f32) -> f32 {
 }
 
 fn draw(canvas: &mut Canvas, scale: f32, time: f32) {
-    let rect = |x: f32, y: f32, w: f32, h: f32| Rect {
-        x: x * scale,
-        y: y * scale,
-        w: w * scale,
-        h: h * scale,
-    };
+    let rect = |x, y, w, h| rect(x, y, w, h).times(scale);
     canvas.fill(rect(0.0, 0.0, WIDTH, HEIGHT), CORNER * scale, BACKGROUND);
     let name = progress(time, NAME_START, NAME_TIME);
     if name > 0.0 {

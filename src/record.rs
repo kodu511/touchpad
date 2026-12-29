@@ -25,9 +25,7 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
-use windows::Win32::Graphics::Gdi::{
-    GetMonitorInfoW, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint,
-};
+use windows::Win32::Graphics::Gdi::{MONITOR_DEFAULTTOPRIMARY, MonitorFromPoint};
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::HRAWINPUT;
 use windows::Win32::UI::Input::KeyboardAndMouse::{VK_ESCAPE, VK_RETURN};
@@ -35,6 +33,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{Result, w};
 
 use crate::canvas::{Align, Canvas, Rect, Style};
+use crate::display;
 use crate::touchpad::{self, Input, Touchpad};
 
 pub const ARGUMENT: &str = "record";
@@ -365,14 +364,9 @@ fn create_window() -> Result<HWND> {
         hCursor: unsafe { LoadCursorW(None, IDC_ARROW) }?,
         ..Default::default()
     };
-    let mut info = MONITORINFO {
-        cbSize: size_of::<MONITORINFO>() as u32,
-        ..Default::default()
-    };
     unsafe {
         let monitor = MonitorFromPoint(POINT::default(), MONITOR_DEFAULTTOPRIMARY);
-        GetMonitorInfoW(monitor, &mut info).ok()?;
-        let area = info.rcMonitor;
+        let area = display::info(monitor)?.rcMonitor;
         RegisterClassW(&class);
         let window = CreateWindowExW(
             WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_APPWINDOW,

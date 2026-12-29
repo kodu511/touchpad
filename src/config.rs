@@ -214,16 +214,11 @@ const SPOTS: [(Spot, &str); 8] = [
     (Spot::Corner(Corner::BottomRight), "bottom_right"),
 ];
 
+/// The position in `SPOTS`, which has the edges and corners in their own order.
 fn spot_index(spot: Spot) -> usize {
     match spot {
-        Spot::Edge(Edge::Left) => 0,
-        Spot::Edge(Edge::Right) => 1,
-        Spot::Edge(Edge::Bottom) => 2,
-        Spot::Edge(Edge::Top) => 3,
-        Spot::Corner(Corner::TopLeft) => 4,
-        Spot::Corner(Corner::TopRight) => 5,
-        Spot::Corner(Corner::BottomLeft) => 6,
-        Spot::Corner(Corner::BottomRight) => 7,
+        Spot::Edge(edge) => edge as usize,
+        Spot::Corner(corner) => 4 + corner as usize,
     }
 }
 
@@ -684,13 +679,10 @@ impl Config {
 
     /// Adds `[taps]` only when a tap has an action or the file has it already.
     fn write_taps(&self, root: &mut Table) -> Result<(), String> {
-        if !root.contains_key("taps") {
-            if self.taps.is_off() {
-                return Ok(());
-            }
-            root.insert("taps", Item::Table(Table::new()));
+        if self.taps.is_off() && !root.contains_key("taps") {
+            return Ok(());
         }
-        let item = root.get_mut("taps").ok_or("taps is missing")?;
+        let item = root.entry("taps").or_insert(Item::Table(Table::new()));
         self.taps
             .write(item.as_table_like_mut().ok_or("taps is not a table")?);
         Ok(())

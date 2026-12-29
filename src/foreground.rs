@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::ptr::null_mut;
 
 use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM};
-use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
+use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DWMWINDOWATTRIBUTE, DwmGetWindowAttribute};
 use windows::Win32::Storage::FileSystem::{
     GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW,
 };
@@ -64,19 +64,32 @@ pub fn open_programs() -> Vec<Program> {
 }
 
 unsafe extern "system" fn collect(window: HWND, list: LPARAM) -> BOOL {
-    unsafe {
-        let tool = GetWindowLongW(window, GWL_EXSTYLE) as u32 & WS_EX_TOOLWINDOW.0 != 0;
-        // Windows hides the windows of suspended apps this way.
-        let mut cloaked = 0u32;
-        let value = (&raw mut cloaked).cast();
-        let size = size_of::<u32>() as u32;
-        let _ = DwmGetWindowAttribute(window, DWMWA_CLOAKED, value, size);
-        let visible = IsWindowVisible(window).as_bool() && cloaked == 0;
-        if visible && !tool && GetWindowTextLengthW(window) > 0 {
-            (*(list.0 as *mut Vec<HWND>)).push(window);
-        }
+    let is_tool = ex_style(window) & WS_EX_TOOLWINDOW.0 != 0;
+    if is_shown(window) && !is_tool && unsafe { GetWindowTextLengthW(window) } > 0 {
+        unsafe { (*(list.0 as *mut Vec<HWND>)).push(window) };
     }
     true.into()
+}
+
+/// Whether a window is visible on this virtual desktop, or minimized.
+pub fn is_shown(hwnd: HWND) -> bool {
+    // Windows cloaks suspended apps and the windows of other desktops.
+    unsafe { IsWindowVisible(hwnd) }.as_bool()
+        && unsafe { dwm_attribute(hwnd, DWMWA_CLOAKED) }.unwrap_or(0u32) == 0
+}
+
+pub fn ex_style(hwnd: HWND) -> u32 {
+    unsafe { GetWindowLongW(hwnd, GWL_EXSTYLE) as u32 }
+}
+
+/// # Safety
+///
+/// `T` must be the type that Windows documents for the attribute.
+pub unsafe fn dwm_attribute<T: Default>(hwnd: HWND, attribute: DWMWINDOWATTRIBUTE) -> Option<T> {
+    let mut value = T::default();
+    let size = size_of::<T>() as u32;
+    unsafe { DwmGetWindowAttribute(hwnd, attribute, (&raw mut value).cast(), size) }.ok()?;
+    Some(value)
 }
 
 /// The program that owns a window.

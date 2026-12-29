@@ -10,9 +10,11 @@ mod title;
 mod windows;
 
 pub use demo::{ARGUMENT, run as run_demo};
-pub use overlay::Switcher;
+pub use overlay::{Switcher, create_window};
+pub use windows::file_icon;
 
 /// Pixels with the alpha multiplied in, 0xAARRGGBB, rows from top to bottom.
+#[derive(Clone)]
 pub struct Picture {
     pub width: u32,
     pub height: u32,

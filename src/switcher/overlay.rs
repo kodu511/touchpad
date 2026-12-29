@@ -7,19 +7,17 @@ use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    GetMonitorInfoW, HMONITOR, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint,
-    MonitorFromRect,
+    HMONITOR, MONITOR_DEFAULTTOPRIMARY, MonitorFromPoint, MonitorFromRect,
 };
-use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::WindowsAndMessaging::*;
-use windows::core::{Result, w};
+use windows::core::{PCWSTR, Result, w};
 
 use super::Place;
 use super::loader::{Loaded, Loader, NO_PICTURE, picture_size};
 use super::render::{Renderer, Texture};
 use super::scene::{Card, Scene, card_size};
 use super::windows::{self as open, Window};
-use crate::theme;
+use crate::{display, theme};
 
 /// Wakes the thread after a command or a picture was sent.
 const WM_WAKE: u32 = WM_APP;
@@ -59,13 +57,15 @@ impl Switcher {
     pub(super) fn spawn_at(point: Option<(i32, i32)>) -> Self {
         let (commands, received) = mpsc::channel();
         let (ready, window) = mpsc::channel();
-        thread::spawn(move || match create_window() {
-            Ok(window) => {
-                let _ = ready.send(window.0 as isize);
-                Overlay::new(window, received, point).run();
-            }
-            Err(e) => eprintln!("The window switcher is not available: {e}"),
-        });
+        thread::spawn(
+            move || match create_window(w!("TouchpadSwitcher"), Some(on_message)) {
+                Ok(window) => {
+                    let _ = ready.send(window.0 as isize);
+                    Overlay::new(window, received, point).run();
+                }
+                Err(e) => eprintln!("The window switcher is not available: {e}"),
+            },
+        );
         // Zero makes every wake-up a message to no window.
         Self {
             commands,
@@ -112,17 +112,17 @@ pub(super) fn wake(window: isize) {
     }
 }
 
-fn create_window() -> Result<HWND> {
+/// Creates a hidden window for showing something over all others.
+pub fn create_window(name: PCWSTR, on_message: WNDPROC) -> Result<HWND> {
     let class = WNDCLASSW {
-        lpfnWndProc: Some(on_message),
-        lpszClassName: w!("TouchpadSwitcher"),
+        lpfnWndProc: on_message,
+        lpszClassName: name,
         ..Default::default()
     };
     unsafe {
         RegisterClassW(&class);
-        let window = CreateWindowExW(
-            // Never takes focus or clicks, stays out of Alt+Tab, and blends
-            // per-pixel alpha via DWM.
+        CreateWindowExW(
+            // Never takes focus or clicks, and stays out of Alt+Tab.
             WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
             class.lpszClassName,
             None,
@@ -135,8 +135,7 @@ fn create_window() -> Result<HWND> {
             None,
             None,
             None,
-        )?;
-        Ok(window)
+        )
     }
 }
 
@@ -170,18 +169,9 @@ impl Monitor {
     }
 
     fn read(monitor: HMONITOR) -> Result<Self> {
-        let mut info = MONITORINFO {
-            cbSize: size_of::<MONITORINFO>() as u32,
-            ..Default::default()
-        };
-        let (mut dpi, mut unused) = (96, 96);
-        unsafe {
-            GetMonitorInfoW(monitor, &mut info).ok()?;
-            GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi, &mut unused)?;
-        }
         Ok(Self {
-            area: info.rcMonitor,
-            scale: dpi as f32 / 96.0,
+            area: display::info(monitor)?.rcMonitor,
+            scale: display::scale(monitor)?,
         })
     }
 
@@ -545,8 +535,8 @@ impl Overlay {
                         deck.scene.picture_arrived(index);
                     }
                 }
-                Loaded::Icon(index, icon) => renderer.set_icon(index, &icon),
-                Loaded::Title(index, title) => renderer.set_title(index, &title),
+                Loaded::Icon(index, icon) => renderer.set_icon(index, icon),
+                Loaded::Title(index, title) => renderer.set_title(index, title),
             }
             // What arrives does not move, so this frame has to be asked for.
             deck.last.get_or_insert_with(Instant::now);

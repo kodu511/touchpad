@@ -12,8 +12,7 @@ use std::time::Instant;
 
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    ClientToScreen, DeleteObject, GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO,
-    MonitorFromWindow, ScreenToClient,
+    ClientToScreen, DeleteObject, MONITOR_DEFAULTTONEAREST, MonitorFromWindow, ScreenToClient,
 };
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::HRAWINPUT;
@@ -27,7 +26,7 @@ use crate::config::{Action, App, Config, ConfigFile, EdgeChange, without_numbers
 use crate::shortcut::Shortcut;
 use crate::splash::Splash;
 use crate::touchpad::{self, Input, Touchpad};
-use crate::{fonts, foreground, logo, theme, tray};
+use crate::{display, fonts, foreground, logo, theme, tray};
 use view::{HEIGHT, Id, MARGIN, View, WIDTH, display_name, small_icon};
 
 /// Starts this window instead of the app.
@@ -170,15 +169,8 @@ fn create_window(corner: POINT) -> Result<HWND> {
 /// Sizes the window for the scaling of its screen, and shrinks it if the screen
 /// is too small. Without a corner, the window goes to the middle.
 fn fit(window: HWND, dpi: u32, corner: Option<POINT>) -> Result<()> {
-    let mut info = MONITORINFO {
-        cbSize: size_of::<MONITORINFO>() as u32,
-        ..Default::default()
-    };
-    unsafe {
-        let monitor = MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST);
-        GetMonitorInfoW(monitor, &mut info).ok()?;
-    }
-    let area = info.rcWork;
+    let monitor = unsafe { MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST) };
+    let area = display::info(monitor)?.rcWork;
     let (wide, high) = (area.right - area.left, area.bottom - area.top);
     let scale = (dpi as f32 / 96.0)
         .min(wide as f32 / WIDTH)
@@ -740,6 +732,8 @@ fn more_lines(size: i32) -> Lines {
 /// The programs that are open and have no entry, and a line to remove the
 /// selected program.
 fn add_lines(size: i32) -> Lines {
+    // The state is not borrowed below, because the list of open programs asks
+    // this window for its title too.
     let state = with_state(|s| (s.view.config.clone(), s.view.selected_name()));
     let Some((config, selected)) = state else {
         return Vec::new();

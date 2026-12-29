@@ -9,14 +9,12 @@ use std::time::{Duration, Instant};
 use std::{fs, slice, thread};
 
 use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
-use windows::Win32::Graphics::Dwm::{
-    DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DWMWINDOWATTRIBUTE, DwmGetWindowAttribute,
-};
+use windows::Win32::Graphics::Dwm::DWMWA_EXTENDED_FRAME_BOUNDS;
 use windows::Win32::Graphics::Gdi::{
-    BITMAP, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC,
-    CreateDIBSection, DIB_RGB_COLORS, DeleteDC, GdiFlush, GetDC, GetMonitorInfoW, GetObjectW,
-    HALFTONE, HBITMAP, HDC, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromRect, PatBlt,
-    ReleaseDC, SRCCOPY, SelectObject, SetBrushOrgEx, SetStretchBltMode, StretchBlt, WHITENESS,
+    BITMAP, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS,
+    DeleteDC, GdiFlush, GetDC, GetObjectW, HALFTONE, HBITMAP, HDC, MONITOR_DEFAULTTONEAREST,
+    MonitorFromRect, PatBlt, ReleaseDC, SRCCOPY, SelectObject, SetBrushOrgEx, SetStretchBltMode,
+    StretchBlt, WHITENESS,
 };
 use windows::Win32::Storage::EnhancedStorage::PKEY_AppUserModel_ID;
 use windows::Win32::Storage::Packaging::Appx::{
@@ -29,18 +27,19 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::Shell::PropertiesSystem::{IPropertyStore, SHGetPropertyStoreForWindow};
 use windows::Win32::UI::WindowsAndMessaging::{
     DI_MASK, DI_NORMAL, DrawIconEx, EnumChildWindows, EnumWindows, GA_ROOT, GA_ROOTOWNER,
-    GCLP_HICON, GW_OWNER, GWL_EXSTYLE, GetAncestor, GetClassLongPtrW, GetForegroundWindow,
-    GetIconInfo, GetLastActivePopup, GetShellWindow, GetWindow, GetWindowDisplayAffinity,
-    GetWindowLongW, GetWindowPlacement, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
-    GetWindowThreadProcessId, HICON, ICON_BIG, ICON_SMALL2, ICONINFO, IsIconic, IsWindow,
-    IsWindowVisible, PrivateExtractIconsW, SMTO_ABORTIFHUNG, SW_RESTORE, SendMessageTimeoutW,
-    SetForegroundWindow, ShowWindowAsync, WDA_NONE, WINDOW_EX_STYLE, WINDOWPLACEMENT, WM_GETICON,
-    WM_NULL, WPF_RESTORETOMAXIMIZED, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    GCLP_HICON, GW_OWNER, GetAncestor, GetClassLongPtrW, GetForegroundWindow, GetIconInfo,
+    GetLastActivePopup, GetShellWindow, GetWindow, GetWindowDisplayAffinity, GetWindowPlacement,
+    GetWindowRect, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, HICON, ICON_BIG,
+    ICON_SMALL2, ICONINFO, IsIconic, IsWindow, PrivateExtractIconsW, SMTO_ABORTIFHUNG, SW_RESTORE,
+    SendMessageTimeoutW, SetForegroundWindow, ShowWindowAsync, WDA_NONE, WINDOW_EX_STYLE,
+    WINDOWPLACEMENT, WM_GETICON, WM_NULL, WPF_RESTORETOMAXIMIZED, WS_EX_APPWINDOW,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
 };
 use windows::core::{BOOL, HSTRING, Owned, PCWSTR, PWSTR};
 
-use crate::canvas::Canvas;
-use crate::foreground::{self, Program};
+use crate::canvas::{Canvas, bitmap_info};
+use crate::display;
+use crate::foreground::{self, Program, dwm_attribute, ex_style, is_shown};
 
 use super::Picture;
 
@@ -344,17 +343,6 @@ fn last_popup(hwnd: HWND) -> HWND {
     unsafe { GetLastActivePopup(GetAncestor(hwnd, GA_ROOTOWNER)) }
 }
 
-/// Whether a window is visible on this virtual desktop, or minimized.
-fn is_shown(hwnd: HWND) -> bool {
-    // Windows cloaks suspended apps and the windows of other desktops.
-    unsafe { IsWindowVisible(hwnd) }.as_bool()
-        && dwm_attribute(hwnd, DWMWA_CLOAKED).unwrap_or(0u32) == 0
-}
-
-fn ex_style(hwnd: HWND) -> u32 {
-    unsafe { GetWindowLongW(hwnd, GWL_EXSTYLE) as u32 }
-}
-
 /// The title. Windows keeps a copy of it, so this never waits for the program.
 fn title(hwnd: HWND) -> Option<String> {
     let length = unsafe { GetWindowTextLengthW(hwnd) };
@@ -363,16 +351,9 @@ fn title(hwnd: HWND) -> Option<String> {
     (length > 0).then(|| String::from_utf16_lossy(&text[..length as usize]))
 }
 
-fn dwm_attribute<T: Default>(hwnd: HWND, attribute: DWMWINDOWATTRIBUTE) -> Option<T> {
-    let mut value = T::default();
-    let size = size_of::<T>() as u32;
-    unsafe { DwmGetWindowAttribute(hwnd, attribute, (&raw mut value).cast(), size) }.ok()?;
-    Some(value)
-}
-
 /// The frame on screen, without the invisible borders.
 fn visible_frame(hwnd: HWND) -> RECT {
-    dwm_attribute(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS).unwrap_or_else(|| {
+    unsafe { dwm_attribute(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS) }.unwrap_or_else(|| {
         let mut rect = RECT::default();
         let _ = unsafe { GetWindowRect(hwnd, &mut rect) };
         rect
@@ -389,14 +370,8 @@ fn frame_after_restore(hwnd: HWND) -> RECT {
         return visible_frame(hwnd);
     }
     let normal = placement.rcNormalPosition;
-    let mut screen = MONITORINFO {
-        cbSize: size_of::<MONITORINFO>() as u32,
-        ..Default::default()
-    };
-    unsafe {
-        let monitor = MonitorFromRect(&normal, MONITOR_DEFAULTTONEAREST);
-        let _ = GetMonitorInfoW(monitor, &mut screen);
-    }
+    let monitor = unsafe { MonitorFromRect(&normal, MONITOR_DEFAULTTONEAREST) };
+    let screen = display::info(monitor).unwrap_or_default();
     if placement.flags.contains(WPF_RESTORETOMAXIMIZED) {
         screen.rcWork
     } else {
@@ -431,24 +406,17 @@ impl Ddb {
             if screen.is_invalid() {
                 return None;
             }
-            let dc = CreateCompatibleDC(Some(screen));
             let bitmap = CreateCompatibleBitmap(screen, width as i32, height as i32);
+            let ddb = Self {
+                dc: CreateCompatibleDC(Some(screen)),
+                _bitmap: Owned::new(bitmap),
+            };
             ReleaseDC(None, screen);
-            if dc.is_invalid() || bitmap.is_invalid() {
-                if !dc.is_invalid() {
-                    let _ = DeleteDC(dc);
-                }
-                if !bitmap.is_invalid() {
-                    let _ = Owned::new(bitmap);
-                }
+            if ddb.dc.is_invalid() || ddb._bitmap.is_invalid() {
                 return None;
             }
-            let bitmap = Owned::new(bitmap);
-            SelectObject(dc, (*bitmap).into());
-            Some(Self {
-                dc,
-                _bitmap: bitmap,
-            })
+            SelectObject(ddb.dc, (*ddb._bitmap).into());
+            Some(ddb)
         }
     }
 }
@@ -460,34 +428,36 @@ impl Drop for Ddb {
 }
 
 /// A bitmap in memory that Windows can draw on.
-struct Dib {
-    dc: HDC,
+pub(super) struct Dib {
+    pub(super) dc: HDC,
     /// Freed after `drop` has deleted the DC that uses it.
     _bitmap: Owned<HBITMAP>,
-    pixels: *mut u32,
+    pub(super) pixels: *mut u32,
     len: usize,
 }
 
+// Safety: Windows lets any thread use these, one at a time.
+unsafe impl Send for Dib {}
+
 impl Dib {
-    fn new(width: u32, height: u32) -> Option<Self> {
+    pub(super) fn new(width: u32, height: u32) -> Option<Self> {
         let mut memory = null_mut();
-        let info = bitmap_info(width, height);
+        let info = bitmap_info(width as i32, height as i32);
         unsafe {
             let bitmap =
                 CreateDIBSection(None, &info, DIB_RGB_COLORS, &mut memory, None, 0).ok()?;
-            let bitmap = Owned::new(bitmap);
-            let dc = CreateCompatibleDC(None);
-            // Windows runs out of these when a program leaks them.
-            if memory.is_null() || dc.is_invalid() {
-                return None;
-            }
-            SelectObject(dc, (*bitmap).into());
-            Some(Self {
-                dc,
-                _bitmap: bitmap,
+            let dib = Self {
+                dc: CreateCompatibleDC(None),
+                _bitmap: Owned::new(bitmap),
                 pixels: memory.cast(),
                 len: width as usize * height as usize,
-            })
+            };
+            // Windows runs out of these when a program leaks them.
+            if dib.pixels.is_null() || dib.dc.is_invalid() {
+                return None;
+            }
+            SelectObject(dib.dc, (*dib._bitmap).into());
+            Some(dib)
         }
     }
 
@@ -503,21 +473,6 @@ impl Dib {
 impl Drop for Dib {
     fn drop(&mut self) {
         let _ = unsafe { DeleteDC(self.dc) };
-    }
-}
-
-fn bitmap_info(width: u32, height: u32) -> BITMAPINFO {
-    BITMAPINFO {
-        bmiHeader: BITMAPINFOHEADER {
-            biSize: size_of::<BITMAPINFOHEADER>() as u32,
-            biWidth: width as i32,
-            // Negative, so the first row is the top one.
-            biHeight: -(height as i32),
-            biPlanes: 1,
-            biBitCount: 32,
-            ..Default::default()
-        },
-        ..Default::default()
     }
 }
 
@@ -546,13 +501,6 @@ fn fit((width, height): (u32, u32), limit: (u32, u32)) -> (u32, u32) {
 fn runs_others(program: &str) -> bool {
     let program = program.to_lowercase();
     program.starts_with("java") || program.starts_with("python")
-}
-
-fn bitmap_size(bitmap: HBITMAP) -> (u32, u32) {
-    let mut info = BITMAP::default();
-    let size = size_of::<BITMAP>() as i32;
-    unsafe { GetObjectW(bitmap.into(), size, Some((&raw mut info).cast())) };
-    (info.bmWidth as u32, info.bmHeight as u32)
 }
 
 /// Sends a message to a window. `None` if the program does not answer in time.
@@ -593,7 +541,10 @@ fn icon_width(icon: HICON) -> u32 {
         let _color = Owned::new(info.hbmColor);
         Owned::new(info.hbmMask)
     };
-    bitmap_size(*mask).0
+    let mut bitmap = BITMAP::default();
+    let size = size_of::<BITMAP>() as i32;
+    unsafe { GetObjectW((*mask).into(), size, Some((&raw mut bitmap).cast())) };
+    bitmap.bmWidth as u32
 }
 
 /// The icon of an app from the Store. Its program file often has only a small one.
@@ -705,7 +656,7 @@ fn logo_variant(end: &str) -> Option<(u32, bool)> {
 }
 
 /// The first icon in a program file.
-fn file_icon(path: &Path, size: u32) -> Option<Picture> {
+pub fn file_icon(path: &Path, size: u32) -> Option<Picture> {
     let mut name = [0; 260];
     let path: Vec<u16> = path.as_os_str().encode_wide().collect();
     // The rest stays zero, which ends the name.

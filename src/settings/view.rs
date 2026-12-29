@@ -7,7 +7,7 @@ use windows::core::PCWSTR;
 
 use super::icons::{self, Icon};
 use super::pad::{CORNERS, EDGES, Pad, PadColors, Shown, Widths};
-use crate::canvas::{Align, Canvas, Point, Rect, Style};
+use crate::canvas::{Align, Canvas, Point, Rect, Style, rect};
 use crate::config::{
     Action, App, Config, EdgeChange, EdgeSettings, Screen, TapAction, without_numbers,
 };
@@ -242,10 +242,6 @@ const DARK: Colors = Colors {
         shadow: 0.55,
     },
 };
-
-const fn rect(x: f32, y: f32, w: f32, h: f32) -> Rect {
-    Rect { x, y, w, h }
-}
 
 fn contains(r: Rect, x: f32, y: f32) -> bool {
     x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h
@@ -1415,9 +1411,7 @@ fn widths(config: &Config, app: Option<usize>) -> Widths {
 }
 
 fn copy(from: &Canvas) -> Canvas {
-    let mut canvas = Canvas::new(from.width, from.height);
-    canvas.pixels_mut().copy_from_slice(from.pixels());
-    canvas
+    Canvas::from_pixels(from.width, from.height, from.pixels())
 }
 
 /// The name of a program. Without one of its own, it is the product without
