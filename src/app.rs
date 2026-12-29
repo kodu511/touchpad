@@ -205,7 +205,10 @@ impl App {
         let received = Instant::now();
         match typing::sender(handle) {
             Some(Sender::Device) => {}
-            Some(Sender::Keyboard) => return cursor::with_taps(|taps| taps.on_key(received)),
+            Some(Sender::Keyboard) => {
+                cursor::with_taps(|taps| taps.on_key(received));
+                return self.finish_singles(Some(received));
+            }
             // `Input::read` below would copy the data of a key, so nothing that
             // could be one gets there.
             Some(Sender::Program) | None => return,
@@ -235,7 +238,10 @@ impl App {
                 let edges = self.pads[index].recognizer.pending_edges();
                 self.actions.prepare(&self.here, edges);
             }
-            if let Some((spot, gesture)) = self.tap(index, &touches, stopped, held, received) {
+            let tapped = self.tap(index, &touches, stopped, held, received);
+            // A waiting tap that this report ended runs before the tap that did.
+            self.finish_singles(Some(received));
+            if let Some((spot, gesture)) = tapped {
                 self.actions.tap(spot, gesture, &self.here);
             }
         }
@@ -284,8 +290,13 @@ impl App {
         }
     }
 
+    /// Runs the taps that are over. The taps are borrowed only while one is
+    /// taken, because replaying a click runs the mouse hook.
     fn finish_singles(&mut self, now: Option<Instant>) {
-        while let Some(single) = cursor::with_taps(|taps| taps.pending_single(now)) {
+        // A click would land where the cursor is frozen, or in the window
+        // switcher, which is open for as long as its slide lasts.
+        let clicks = self.freeze.is_none() && !self.sliding;
+        while let Some(single) = cursor::with_taps(|taps| taps.pending_single(now, clicks)) {
             match single {
                 Single::Action(spot) => self.actions.tap(spot, Gesture::Tap, &self.here),
                 Single::Click(button) => crate::keys::click(button),
@@ -388,6 +399,8 @@ impl App {
         match event {
             Event::Started(edge) => {
                 cursor::with_taps(Taps::slide_started);
+                // The tap that the slide ended runs while the cursor is free.
+                self.finish_singles(Some(received));
                 self.sliding = true;
                 self.hold_cursor();
                 unsafe { SetTimer(Some(self.window), WATCHDOG, WATCHDOG_MS, None) };

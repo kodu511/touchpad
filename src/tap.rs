@@ -400,14 +400,19 @@ impl Taps {
         }
     }
 
-    pub fn pending_single(&mut self, now: Option<Instant>) -> Option<Single> {
+    /// The next tap that is over and has to run. It ends the wait of a tap that
+    /// can get no pair at `now`, or of any waiting tap without it. Without
+    /// `clicks`, a click stays queued until it can be replayed.
+    pub fn pending_single(&mut self, now: Option<Instant>, clicks: bool) -> Option<Single> {
         if self
             .pending
             .is_some_and(|tap| now.is_none_or(|now| now.duration_since(tap.lifted) > DOUBLE))
         {
             self.finish_single();
         }
-        self.ready.pop_front()
+        let runs = |single: &Single| clicks || !matches!(single, Single::Click(_));
+        let at = self.ready.iter().position(runs)?;
+        self.ready.remove(at)
     }
 
     /// Whether a button that is down now may be held by the click of the touch
@@ -968,12 +973,12 @@ mod tests {
             if ms < 100 {
                 run.lift(100);
             }
-            assert_eq!(run.taps.pending_single(Some(run.at(450))), None);
+            assert_eq!(run.taps.pending_single(Some(run.at(450)), true), None);
             assert_eq!(
-                run.taps.pending_single(Some(run.at(451))),
+                run.taps.pending_single(Some(run.at(451)), true),
                 Some(Single::Click(button))
             );
-            assert_eq!(run.taps.pending_single(None), None);
+            assert_eq!(run.taps.pending_single(None, true), None);
             assert_eq!(run.tap(600, p), None);
             assert!(run.press(701));
             assert!(run.release());
@@ -981,9 +986,9 @@ mod tests {
             assert!(run.press(901));
             assert!(run.release());
             assert_eq!(run.taps.gesture, Gesture::DoubleTap);
-            assert_eq!(run.taps.pending_single(None), None);
+            assert_eq!(run.taps.pending_single(None, true), None);
             run.tap(1000, p);
-            assert_eq!(run.taps.pending_single(None), None);
+            assert_eq!(run.taps.pending_single(None, true), None);
         }
     }
 
@@ -997,7 +1002,7 @@ mod tests {
         assert!(run.press(101));
         run.key(120);
         assert_eq!(
-            run.taps.pending_single(Some(run.at(121))),
+            run.taps.pending_single(Some(run.at(121)), true),
             Some(Single::Action(corner))
         );
         assert!(run.release());
@@ -1030,7 +1035,7 @@ mod tests {
             run.tap(120, middle);
             assert_eq!(run.tap(240, p), None);
             assert_eq!(
-                run.taps.pending_single(Some(run.at(340))),
+                run.taps.pending_single(Some(run.at(340)), true),
                 Some(Single::Action(Spot::Corner(Corner::TopLeft)))
             );
         }
@@ -1063,15 +1068,15 @@ mod tests {
         let point = (20.0, 3.0);
         let corner = Some(Spot::Corner(Corner::TopLeft));
         assert_eq!(run.tap(0, point), None);
-        assert_eq!(run.taps.pending_single(Some(run.at(450))), None);
+        assert_eq!(run.taps.pending_single(Some(run.at(450)), true), None);
         assert_eq!(
-            run.taps.pending_single(Some(run.at(451))),
+            run.taps.pending_single(Some(run.at(451)), true),
             corner.map(Single::Action)
         );
         assert_eq!(run.tap(600, point), None);
         assert_eq!(run.tap(800, point), corner);
         assert_eq!(run.taps.gesture, Gesture::DoubleTap);
-        assert_eq!(run.taps.pending_single(Some(run.at(1300))), None);
+        assert_eq!(run.taps.pending_single(Some(run.at(1300)), true), None);
         for ms in (1400..4400).step_by(100) {
             assert_eq!(run.finger(ms, point), None);
         }
@@ -1381,8 +1386,11 @@ mod tests {
             assert!(run.press(101));
             run.taps.reset();
             assert!(run.needs_hook(600), "{double_only}");
-            assert_eq!(run.taps.pending_single(Some(run.at(600))), Some(single));
-            assert_eq!(run.taps.pending_single(None), None);
+            assert_eq!(
+                run.taps.pending_single(Some(run.at(600)), true),
+                Some(single)
+            );
+            assert_eq!(run.taps.pending_single(None, true), None);
             assert!(!run.needs_hook(600));
         }
         // A click that the touch on the pad took is not waiting yet.
@@ -1401,9 +1409,29 @@ mod tests {
         run.finger(200, p);
         assert_eq!(run.tap(5000, MIDDLE), None);
         assert_eq!(
-            run.taps.pending_single(Some(run.at(5100))),
+            run.taps.pending_single(Some(run.at(5100)), true),
             Some(Single::Action(corner))
         );
+    }
+
+    #[test]
+    fn a_click_waits_while_it_cannot_be_replayed() {
+        let mut run = Run::new();
+        run.taps.doubles = [true; 4];
+        run.taps.double_only[0] = true;
+        run.tap(0, (3.0, 3.0));
+        assert!(run.press(101));
+        // A tap on another corner ends the wait of the first one, and a key then
+        // ends the wait of the second one.
+        run.tap(200, (114.0, 3.0));
+        run.key(310);
+        // The action behind the click does not wait for it.
+        let action = Single::Action(Spot::Corner(Corner::TopRight));
+        assert_eq!(run.taps.pending_single(None, false), Some(action));
+        assert_eq!(run.taps.pending_single(None, false), None);
+        assert!(run.needs_hook(900));
+        let click = Single::Click(Button::Left);
+        assert_eq!(run.taps.pending_single(None, true), Some(click));
     }
 
     /// Replays the recording of one person's touches, which stays out of the
