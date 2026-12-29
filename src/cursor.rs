@@ -6,8 +6,8 @@ use std::time::Instant;
 
 use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, HC_ACTION, HHOOK, SetWindowsHookExW, UnhookWindowsHookEx, WH_MOUSE_LL,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_RBUTTONDOWN, WM_RBUTTONUP,
+    CallNextHookEx, HC_ACTION, HHOOK, MSLLHOOKSTRUCT, SetWindowsHookExW, UnhookWindowsHookEx,
+    WH_MOUSE_LL, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_RBUTTONDOWN, WM_RBUTTONUP,
 };
 use windows::core::Result;
 
@@ -42,7 +42,10 @@ impl Drop for ClickBlock {
 }
 
 unsafe extern "system" fn block_clicks(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-    if code == HC_ACTION as i32 && is_kept(wparam.0 as u32) {
+    if code == HC_ACTION as i32
+        && unsafe { (*(lparam.0 as *const MSLLHOOKSTRUCT)).dwExtraInfo } != crate::keys::REPLAY
+        && is_kept(wparam.0 as u32)
+    {
         return LRESULT(1);
     }
     unsafe { CallNextHookEx(None, code, wparam, lparam) }

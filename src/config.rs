@@ -288,6 +288,16 @@ fn read_taps<'de, D: Deserializer<'de>>(
             })?;
         let action = TapAction::parse(&text)
             .map_err(|e| D::Error::custom(format!("taps: {key} is wrong. {e}")))?;
+        if at < 4
+            && matches!(
+                action,
+                TapAction::SeekForward(_) | TapAction::SeekBackward(_)
+            )
+        {
+            return Err(D::Error::custom(format!(
+                "taps: {key} cannot seek. Use a corner gesture."
+            )));
+        }
         Ok((at, action))
     };
     table.into_iter().map(read).collect()
@@ -1240,6 +1250,20 @@ mod tests {
         }
         let with_program = saved(old, |c| c.apps.push(App::new("a.exe".into(), None)));
         assert!(!with_program.contains("taps"), "{with_program}");
+    }
+
+    #[test]
+    fn edge_seeks_are_rejected_in_defaults_and_program_overrides() {
+        for text in [
+            "[taps]\nleft = 'seek-forward-10'",
+            "[[apps]]\nprogram = 'player.exe'\ntaps = { top = 'seek-backward-5' }",
+        ] {
+            assert!(
+                Config::parse(text)
+                    .unwrap_err()
+                    .contains("Use a corner gesture")
+            );
+        }
     }
 
     #[test]

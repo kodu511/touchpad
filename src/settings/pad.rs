@@ -98,7 +98,6 @@ pub struct Pad {
     /// width of the strip.
     reach: [f32; 4],
     active: [bool; 4],
-    priority: [Edge; 4],
     touches: Vec<Point>,
     /// How much of each pixel belongs to the top of the pad.
     top: Vec<u8>,
@@ -169,7 +168,6 @@ impl Pad {
             spot: [0.5; 4],
             reach: widths.map(|w| reach(w.unwrap_or(8.0))),
             active: widths.map(|width| width.is_some()),
-            priority: EDGES,
             touches: Vec::new(),
             top: Vec::new(),
         };
@@ -271,32 +269,14 @@ impl Pad {
         points
     }
 
-    pub fn prioritize(&mut self, edge: Edge) {
-        if let Some(index) = self.priority.iter().position(|&other| other == edge) {
-            self.priority[..=index].rotate_right(1);
-        }
-    }
-
     fn ends(&self, edge: Edge) -> (f32, f32) {
-        let (length, near, far) = if edge.is_level() {
-            (self.width, Edge::Left, Edge::Right)
+        let length = if edge.is_level() {
+            self.width
         } else {
-            (self.height, Edge::Top, Edge::Bottom)
+            self.height
         };
-        let inset = |neighbor: Edge| {
-            let wins = self
-                .priority
-                .iter()
-                .take_while(|&&other| other != edge)
-                .any(|&other| other == neighbor);
-            if wins && self.active[neighbor as usize] {
-                BAR_END.max(self.reach[neighbor as usize] + 1.0)
-            } else {
-                BAR_END
-            }
-        };
-        let mut start = inset(near);
-        let mut end = length - inset(far);
+        let mut start = BAR_END;
+        let mut end = length - BAR_END;
         if edge.is_level() {
             let (left, right) = if edge == Edge::Top {
                 (Corner::TopLeft, Corner::TopRight)
@@ -430,7 +410,7 @@ impl Pad {
     /// The strip that a point on the pad belongs to.
     fn strip_at(&self, point: Point, widths: &Widths) -> Option<Edge> {
         let distances = self.distances(point);
-        self.priority
+        EDGES
             .into_iter()
             .find(|&edge| widths[edge as usize].is_some_and(|w| distances[edge as usize] <= w))
     }
@@ -438,7 +418,7 @@ impl Pad {
     /// The strip at a point in the window. Thin strips are easier to hit.
     pub fn hit(&self, point: Point, widths: &Widths) -> Option<Edge> {
         let (w, h) = (self.width, self.height);
-        self.priority.into_iter().find(|&edge| {
+        EDGES.into_iter().find(|&edge| {
             let deep = widths[edge as usize].unwrap_or(0.0).max(8.0);
             let corners = match edge {
                 Edge::Left => [(0.0, 0.0), (deep, 0.0), (deep, h), (0.0, h)],
@@ -1114,30 +1094,15 @@ mod tests {
     }
 
     #[test]
-    fn a_wide_bar_shortens_only_the_adjacent_ends() {
+    fn resizing_any_strip_preserves_all_strip_ends() {
         let mut pad = Pad::new((117.0, 72.0), &WIDTHS);
         let ends = |pad: &Pad| EDGES.map(|edge| pad.bar(edge).ends());
         let before = ends(&pad);
         for i in 0..4 {
             let mut widths = WIDTHS;
             widths[i] = Some(30.0);
-            pad.prioritize(EDGES[i]);
             settle(&mut pad, &widths);
-            let after = ends(&pad);
-            assert_eq!(after[i], before[i]);
-            for neighbor in EDGES {
-                if neighbor.is_level() == EDGES[i].is_level() {
-                    continue;
-                }
-                let j = neighbor as usize;
-                if matches!(EDGES[i], Edge::Left | Edge::Top) {
-                    assert!(after[j].0 > before[j].0);
-                    assert_eq!(after[j].1, before[j].1);
-                } else {
-                    assert_eq!(after[j].0, before[j].0);
-                    assert!(after[j].1 < before[j].1);
-                }
-            }
+            assert_eq!(ends(&pad), before);
             settle(&mut pad, &WIDTHS);
             assert_eq!(ends(&pad), before);
         }

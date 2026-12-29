@@ -588,7 +588,10 @@ impl State {
             }),
             Id::DoubleTapCorners => view.change_corner(None),
             Id::CornerWidth | Id::HoldTime => return,
-            Id::Gesture(gesture) => view.gesture = gesture,
+            Id::Gesture(gesture) => {
+                view.gesture = gesture;
+                return;
+            }
             Id::Tap(tile) => view.choose_tap(tile),
             Id::Action(action) => {
                 let now = view.edge();

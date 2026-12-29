@@ -467,14 +467,16 @@ impl View {
     }
 
     fn changes_tap(&self, spot: Spot) -> bool {
-        self.config.has_override(self.app, spot, self.gesture)
+        [Gesture::Tap, Gesture::DoubleTap, Gesture::Hold]
+            .into_iter()
+            .any(|gesture| self.config.has_override(self.app, spot, gesture))
     }
 
     /// Whether the selected program changes what the open page shows.
     fn is_changed(&self) -> bool {
         match self.page() {
             Page::Slide => self.change_in(self.selected_edge()).is_some(),
-            Page::Tap => self.changes_tap(self.spot),
+            Page::Tap => self.config.has_override(self.app, self.spot, self.gesture),
         }
     }
 
@@ -526,6 +528,7 @@ impl View {
         let was = self.app.and_then(|i| self.config.apps.get(i));
         let was = was.map(|app| (app.program.clone(), app.product.clone()));
         self.config = config;
+        self.pad.set_corner_widths(self.config.corner_widths);
         self.app = was.and_then(|(program, product)| {
             let same = |app: &App| {
                 let similar = product.as_deref().is_some_and(|p| app.names_product(p));
@@ -724,9 +727,6 @@ impl View {
         }
         let (app, edge) = (drag.app, drag.edge);
         let old = self.config.edge_in(app, edge).width_mm;
-        if old != width {
-            self.pad.prioritize(edge);
-        }
         let change = EdgeChange {
             width_mm: Some(width),
             ..Default::default()
@@ -810,7 +810,6 @@ impl View {
         if next == self.edge().width_mm {
             return false;
         }
-        self.pad.prioritize(self.selected_edge());
         self.set(EdgeChange {
             width_mm: Some(next),
             ..Default::default()
@@ -908,7 +907,7 @@ impl View {
                 all.push((Id::Tap(Tile::SeekBackward), tile_place(7)));
                 all.push((Id::CornerWidth, rect(440.0, 552.0, 256.0, 30.0)));
                 if self.gesture == Gesture::DoubleTap {
-                    all.push((Id::DoubleTapCorners, rect(440.0, 502.0, 256.0, 34.0)));
+                    all.push((Id::DoubleTapCorners, rect(440.0, 494.0, 256.0, 34.0)));
                 } else if self.gesture == Gesture::Hold {
                     all.push((Id::HoldTime, rect(440.0, 509.0, 256.0, 22.0)));
                 }
@@ -917,7 +916,7 @@ impl View {
                 }
             }
             if matches!(self.tap(), TapAction::Shortcut(_)) {
-                all.push((Id::TapKeys, rect(440.0, 464.0, 256.0, 38.0)));
+                all.push((Id::TapKeys, rect(440.0, 450.0, 256.0, 38.0)));
             }
         } else {
             for (i, action) in Action::ALL.into_iter().enumerate() {
@@ -1037,7 +1036,7 @@ impl View {
             return false;
         };
         if matches!(id, Id::Tap(_) | Id::TapKeys) || (id == Id::Width && self.page() == Page::Tap) {
-            return !self.changes_tap(self.spot);
+            return !self.config.has_override(self.app, self.spot, self.gesture);
         }
         let change = app.edge(self.selected_edge());
         match id {
@@ -1652,9 +1651,7 @@ fn draw_tap_text(p: &mut Painter, tap: &TapAction) {
     let c = p.colors;
     match tap {
         TapAction::Shortcut(_) => {
-            let place = rect(440.0, 434.0, 256.0, 18.0);
-            p.text("Keys to press", BOLD, 13.0, Align::Left, place, c.text);
-            let place = rect(440.0, 512.0, 256.0, 18.0);
+            let place = rect(440.0, 430.0, 256.0, 18.0);
             let text = "Click to record other keys.";
             p.text(text, FONT, 12.0, Align::Left, place, c.dim);
         }
@@ -2355,6 +2352,24 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn corner_marks_persist_across_tabs_and_reload_updates_the_preview() {
+        let mut view = view();
+        view.replace(programs(1));
+        view.select(Some(0));
+        view.select_spot(TOP_RIGHT);
+        view.gesture = Gesture::Hold;
+        view.choose_tap(Tile::Previous);
+        view.gesture = Gesture::Tap;
+        assert!(view.changes_tap(TOP_RIGHT));
+        assert!(!view.is_changed());
+        let before = view.pad.spot_box(Corner::TopRight);
+        let mut config = view.config.clone();
+        config.corner_widths[1] = 30;
+        view.replace(config);
+        assert!(view.pad.spot_box(Corner::TopRight).w > before.w);
     }
 
     #[test]

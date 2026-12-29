@@ -197,8 +197,15 @@ impl Actions {
                     .skip(*config.action(spot, gesture) == TapAction::Next);
                 self.bar.end();
             }
-            TapAction::SeekForward(seconds) => self.media.seek_forward(*seconds),
-            TapAction::SeekBackward(seconds) => self.media.seek_backward(*seconds),
+            TapAction::SeekForward(seconds) | TapAction::SeekBackward(seconds) => {
+                show(Source::Video);
+                if matches!(config.action(spot, gesture), TapAction::SeekForward(_)) {
+                    self.media.seek_forward(*seconds);
+                } else {
+                    self.media.seek_backward(*seconds);
+                }
+                self.bar.end();
+            }
             TapAction::PlayPause => keys::press(&[VK_MEDIA_PLAY_PAUSE]),
             TapAction::Shortcut(shortcut) => keys::press(&shortcut.keys),
             TapAction::Off => {}

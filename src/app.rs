@@ -20,7 +20,7 @@ use crate::config::{Action, Config, ConfigFile, EdgeSettings, Gesture};
 use crate::cursor::{self, ClickBlock, Freeze};
 use crate::foreground;
 use crate::gesture::{Edge, Event, Recognizer, Spot, Strips};
-use crate::tap::Taps;
+use crate::tap::{Single, Taps};
 use crate::touchpad::{self, Input, Touches, Touchpad};
 use crate::tray::{Request, Tray};
 use crate::typing::{self, Sender};
@@ -280,13 +280,20 @@ impl App {
         }
     }
 
+    fn finish_singles(&mut self, now: Option<Instant>) {
+        while let Some(single) = cursor::with_taps(|taps| taps.pending_single(now)) {
+            match single {
+                Single::Action(spot) => self.actions.tap(spot, Gesture::Tap, &self.here),
+                Single::Click(button) => crate::keys::click(button),
+            }
+        }
+    }
+
     /// Takes the hook away when it is no longer needed, or when reports stop.
     fn on_click_watch(&mut self) {
         let now = Instant::now();
         if !self.tray.is_paused() && !self.disabled_here {
-            while let Some(spot) = cursor::with_taps(|taps| taps.pending_single(Some(now))) {
-                self.actions.tap(spot, Gesture::Tap, &self.here);
-            }
+            self.finish_singles(Some(now));
         }
         if self.last_report.elapsed() > SILENCE || self.tray.is_paused() {
             cursor::with_taps(Taps::reset);
@@ -300,9 +307,7 @@ impl App {
         self.reload_settings();
         let (app, here) = settings_in_front(&self.config, &mut self.products);
         if here != self.here && !self.tray.is_paused() {
-            while let Some(spot) = cursor::with_taps(|taps| taps.pending_single(None)) {
-                self.actions.tap(spot, Gesture::Tap, &self.here);
-            }
+            self.finish_singles(None);
         }
         self.disabled_here = app.is_some_and(|i| !self.config.apps[i].gestures);
         self.pads[pad].recognizer.set_strips(strips(&here));
@@ -317,6 +322,8 @@ impl App {
             ];
             taps.doubles = corners.map(|c| here.enabled(Spot::Corner(c), Gesture::DoubleTap));
             taps.holds = corners.map(|c| here.enabled(Spot::Corner(c), Gesture::Hold));
+            taps.double_only = corners
+                .map(|c| !here.enabled(Spot::Corner(c), Gesture::Tap) && taps.doubles[c as usize]);
             taps.hold_only = corners
                 .map(|c| !here.enabled(Spot::Corner(c), Gesture::Tap) && !taps.doubles[c as usize]);
         });
@@ -371,6 +378,7 @@ impl App {
     fn on_event(&mut self, event: Event, pad: usize, received: Instant) {
         match event {
             Event::Started(edge) => {
+                cursor::with_taps(Taps::slide_started);
                 self.sliding = true;
                 self.hold_cursor();
                 unsafe { SetTimer(Some(self.window), WATCHDOG, WATCHDOG_MS, None) };
