@@ -15,7 +15,7 @@ use windows::core::{PCWSTR, Result, w};
 
 use super::Place;
 use super::loader::{Loaded, Loader, NO_PICTURE, picture_size};
-use super::preview::Preview;
+use super::preview::{Live, Preview};
 use super::render::{Renderer, Texture};
 use super::scene::{Card, Scene, card_size};
 use super::windows::{self as open, Window};
@@ -524,7 +524,7 @@ impl Overlay {
         let live =
             (from_front && !windows[0].minimized && open::can_capture(&windows[0])).then(|| {
                 Preview::start(
-                    windows[0].handle,
+                    windows[0].clone(),
                     monitor.picture_size(&windows[0]),
                     self.window.0 as isize,
                 )
@@ -566,18 +566,16 @@ impl Overlay {
         if deck.closing {
             deck.live = None;
         }
-        let live_frame = deck
-            .live
-            .as_ref()
-            .and_then(|live| live.frames.try_recv().ok());
-        let mut restore_live = false;
+        let live = deck.live.as_ref().and_then(|live| {
+            let frame = live.frames.try_recv().ok()?;
+            live.next();
+            Some(frame)
+        });
         while let Ok(loaded) = deck.loader.loaded.try_recv() {
             match loaded {
+                // A live picture is newer than the one that the loader took.
+                Loaded::Picture(0, _) if deck.has_live_frame => continue,
                 Loaded::Picture(index, picture) => {
-                    if index == 0 && deck.has_live_frame {
-                        restore_live = true;
-                        continue;
-                    }
                     let window = &deck.windows[index];
                     if !window.minimized
                         && let Some(key) = owner(window.handle)
@@ -599,24 +597,28 @@ impl Overlay {
             deck.last.get_or_insert_with(Instant::now);
         }
         let id = deck.windows[0].handle;
-        let picture = live_frame.or_else(|| {
-            if !restore_live {
-                return None;
+        match live {
+            Some(Live::Picture(picture)) => {
+                deck.has_live_frame = true;
+                if let Some(key) = owner(id) {
+                    self.previews.insert(id, (key, picture.clone()));
+                }
+                let detail = deck.loader.wanted(0);
+                if detail != NO_PICTURE {
+                    renderer.set_picture(0, picture);
+                    renderer.reduce_picture(0, detail);
+                    deck.scene.picture_arrived(0);
+                    deck.last.get_or_insert_with(Instant::now);
+                }
             }
-            self.previews.get(&id).map(|(_, picture)| picture.clone())
-        });
-        if let Some(picture) = picture {
-            deck.has_live_frame = true;
-            if let Some(key) = owner(id) {
-                self.previews.insert(id, (key, picture.clone()));
-            }
-            let detail = deck.loader.wanted(0);
-            if detail != NO_PICTURE {
-                renderer.set_picture(0, picture);
-                renderer.reduce_picture(0, detail);
-                deck.scene.picture_arrived(0);
+            Some(Live::Protected) => {
+                self.previews.remove(&id);
+                renderer.reduce_picture(0, NO_PICTURE);
+                deck.live = None;
+                deck.has_live_frame = true;
                 deck.last.get_or_insert_with(Instant::now);
             }
+            None => {}
         }
     }
 
