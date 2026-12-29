@@ -295,13 +295,17 @@ impl App {
 
     /// Takes the hook away when it is no longer needed, or when reports stop.
     fn on_click_watch(&mut self) {
-        let now = Instant::now();
-        if !self.tray.is_paused() && !self.disabled_here {
-            self.finish_singles(Some(now));
-        }
-        if self.last_report.elapsed() > SILENCE || self.tray.is_paused() {
-            cursor::with_taps(Taps::reset);
-        }
+        let paused = self.tray.is_paused();
+        let silent = self.last_report.elapsed() > SILENCE;
+        cursor::with_taps(|taps| {
+            // A pause waits for the lift that makes up for a blocked click.
+            if silent || (paused && !taps.holds_click()) {
+                taps.reset();
+            }
+        });
+        // Even while paused or where gestures are off, because the tap was made
+        // before, and its click is blocked already.
+        self.finish_singles(Some(Instant::now()));
         self.watch_clicks(Instant::now());
     }
 
@@ -310,7 +314,8 @@ impl App {
     fn on_touch(&mut self, pad: usize) {
         self.reload_settings();
         let (app, here) = settings_in_front(&self.config, &mut self.products);
-        if here != self.here && !self.tray.is_paused() {
+        // A waiting tap runs with the settings it was made under.
+        if here != self.here {
             self.finish_singles(None);
         }
         self.disabled_here = app.is_some_and(|i| !self.config.apps[i].gestures);

@@ -77,7 +77,7 @@ Choose an edge in settings and open Tap, or click a corner and choose Tap, Doubl
 - Sliding after landing cancels tap and hold recognition for that touch.
 - A single tap on a double-tap-only corner restores the original click after the wait. A tap with an action does not click. A tap without one clicks as before, and pressing the pad down always clicks.
 - A new tap within half a second after a key press, or while you press a key, does not run its action. It clicks as before, because it may be a palm or thumb that brushes the pad while you type.
-- Taps are left alone while the app is paused, in a program where gestures are off, and while you hold a mouse button down.
+- Taps are left alone while the app is paused, in a program where gestures are off, and while you hold a mouse button down. A tap that already waits for a second one still runs.
 
 ### Settings for one program
 

@@ -207,8 +207,12 @@ impl Taps {
     }
 
     /// Forgets every touch, for when touch data stops. The user may still type.
+    /// A tap that waits for its pair is over too, so it has to run now, or its
+    /// blocked click is lost.
     pub fn reset(&mut self) {
+        self.finish_single();
         *self = Self {
+            ready: std::mem::take(&mut self.ready),
             widths: self.widths,
             hold_tenths: self.hold_tenths,
             doubles: self.doubles,
@@ -363,6 +367,13 @@ impl Taps {
             return Some(candidate.spot);
         }
         None
+    }
+
+    /// Whether the touch on the pad has a blocked click, which its lift makes up
+    /// for.
+    pub fn holds_click(&self) -> bool {
+        let candidate = self.touch.as_ref().and_then(|t| t.candidate);
+        candidate.is_some_and(|c| c.claimed.is_some())
     }
 
     /// A slide owns this touch, even inside the larger rim tolerance.
@@ -1353,6 +1364,46 @@ mod tests {
         assert!(!run.may_hold_click(600));
         // The next finger is a new touch.
         assert_eq!(run.tap(700, LEFT), LEFT_EDGE);
+    }
+
+    #[test]
+    fn a_waiting_tap_is_made_up_for_when_touches_are_forgotten() {
+        let p = (3.0, 3.0);
+        let corner = Spot::Corner(Corner::TopLeft);
+        for (double_only, single) in [
+            (false, Single::Action(corner)),
+            (true, Single::Click(Button::Left)),
+        ] {
+            let mut run = Run::new();
+            run.taps.doubles[0] = true;
+            run.taps.double_only[0] = double_only;
+            run.tap(0, p);
+            assert!(run.press(101));
+            run.taps.reset();
+            assert!(run.needs_hook(600), "{double_only}");
+            assert_eq!(run.taps.pending_single(Some(run.at(600))), Some(single));
+            assert_eq!(run.taps.pending_single(None), None);
+            assert!(!run.needs_hook(600));
+        }
+        // A click that the touch on the pad took is not waiting yet.
+        let mut run = Run::new();
+        run.finger(0, LEFT);
+        assert!(!run.taps.holds_click());
+        assert!(run.press(90));
+        assert!(run.taps.holds_click());
+        run.lift(100);
+        assert!(!run.taps.holds_click());
+        // It is also kept when the next report finds that a touch went silent.
+        let mut run = Run::new();
+        run.taps.doubles[0] = true;
+        run.tap(0, p);
+        assert!(run.press(101));
+        run.finger(200, p);
+        assert_eq!(run.tap(5000, MIDDLE), None);
+        assert_eq!(
+            run.taps.pending_single(Some(run.at(5100))),
+            Some(Single::Action(corner))
+        );
     }
 
     /// Replays the recording of one person's touches, which stays out of the
