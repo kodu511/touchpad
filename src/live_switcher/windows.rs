@@ -466,15 +466,6 @@ impl Photo {
 
 /// Takes a picture of a window, even if others cover it. A busy program can make this slow.
 pub fn photograph(window: &Window) -> Option<Photo> {
-    #[cfg(feature = "simulate")]
-    if let Some(picture) = stand_in(window) {
-        let mut canvas = Canvas::new(picture.width as i32, picture.height as i32)?;
-        if canvas.bitmap.len != picture.pixels.len() {
-            return None;
-        }
-        canvas.bitmap.pixels_mut().copy_from_slice(&picture.pixels);
-        return Some(canvas.into_photo());
-    }
     let target = handle(window.id);
     if window.minimized || unsafe { IsHungAppWindow(target) }.as_bool() {
         return None;
@@ -506,32 +497,8 @@ pub fn photograph(window: &Window) -> Option<Photo> {
     (!empty).then_some(picture)
 }
 
-/// Wine cannot take pictures of other programs. For looking at the switcher there, TOUCHPAD_PICTURES names
-/// a folder with raw pixels, such as "Notepad-1280x800.bgra" for a window with Notepad in its title.
-#[cfg(feature = "simulate")]
-fn stand_in(window: &Window) -> Option<Picture> {
-    let folder = std::env::var_os("TOUCHPAD_PICTURES")?;
-    std::fs::read_dir(folder).ok()?.flatten().find_map(|file| {
-        let name = file.file_name().into_string().ok()?;
-        let (title, size) = name.strip_suffix(".bgra")?.rsplit_once('-')?;
-        let (width, height) = size.split_once('x')?;
-        window.title.contains(title).then_some(Picture {
-            width: width.parse().ok()?,
-            height: height.parse().ok()?,
-            pixels: std::fs::read(file.path()).ok()?,
-        })
-    })
-}
-
 /// Needs COM on this thread.
 pub fn icon(window: &Window, size: i32) -> Option<Picture> {
-    #[cfg(feature = "simulate")]
-    if let Some(picture) = stand_in(&Window {
-        title: format!("icon of {}", window.title),
-        ..window.clone()
-    }) {
-        return Some(picture);
-    }
     let target = handle(window.id);
     app_name(target)
         .and_then(|name| shell_icon(&format!("shell:AppsFolder\\{name}"), size))

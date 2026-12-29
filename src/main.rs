@@ -49,11 +49,6 @@ fn main() {
         let _ = AttachConsole(ATTACH_PARENT_PROCESS);
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     }
-    #[cfg(feature = "simulate")]
-    if std::env::args().nth(1).as_deref() == Some("live-switcher") {
-        live_switcher::try_out();
-        return;
-    }
     if std::env::args().nth(1).as_deref() == Some("bench") {
         if let Err(e) = bench::run() {
             eprintln!("The bench stopped: {e}");

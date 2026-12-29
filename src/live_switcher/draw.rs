@@ -776,42 +776,6 @@ impl Target {
         }
         clicked
     }
-
-    /// What was drawn last, to look at while testing.
-    #[cfg(feature = "simulate")]
-    pub fn read_back(&self, painter: &Painter) -> Result<Picture> {
-        let [width, height] = self.size.map(|s| s as u32);
-        unsafe {
-            let back: ID3D11Texture2D = self.chain.GetBuffer(0)?;
-            let mut shape = D3D11_TEXTURE2D_DESC::default();
-            back.GetDesc(&mut shape);
-            shape.Usage = D3D11_USAGE_STAGING;
-            shape.BindFlags = 0;
-            shape.MiscFlags = 0;
-            shape.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
-            let mut copy = None;
-            painter
-                .device
-                .CreateTexture2D(&shape, None, Some(&mut copy))?;
-            let copy = made(copy);
-            painter.context.CopyResource(&copy, &back);
-            let mut memory = D3D11_MAPPED_SUBRESOURCE::default();
-            painter
-                .context
-                .Map(&copy, 0, D3D11_MAP_READ, 0, Some(&mut memory))?;
-            let mut pixels = Vec::with_capacity((width * height * 4) as usize);
-            for y in 0..height as usize {
-                let row = memory.pData.cast::<u8>().add(y * memory.RowPitch as usize);
-                pixels.extend_from_slice(std::slice::from_raw_parts(row, width as usize * 4));
-            }
-            painter.context.Unmap(&copy, 0);
-            Ok(Picture {
-                width,
-                height,
-                pixels,
-            })
-        }
-    }
 }
 
 impl Drop for Target {

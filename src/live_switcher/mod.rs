@@ -405,13 +405,6 @@ fn show(
     let (mut frames, mut slow) = (0, 0);
     let mut queued = queued.into_iter();
     loop {
-        #[cfg(feature = "simulate")]
-        let asks_now = queued
-            .by_ref()
-            .chain(asks.try_iter())
-            .filter(|_| !films())
-            .chain(script(frames));
-        #[cfg(not(feature = "simulate"))]
         let asks_now = queued.by_ref().chain(asks.try_iter());
         for ask in asks_now {
             last_used = now;
@@ -509,8 +502,6 @@ fn show(
         if ending > FADE_FROM {
             target.fade(((CLOSING - ending) / (CLOSING - FADE_FROM)).clamp(0.0, 1.0));
         }
-        #[cfg(feature = "simulate")]
-        save_frame(&target, painter, frames);
         target.present().map_err(text)?;
         if frames == 1 {
             eprintln!(
@@ -549,67 +540,12 @@ fn cancel(row: &mut Row, in_front: bool, now: Instant) -> Closing {
     }
 }
 
-#[cfg(not(feature = "simulate"))]
 fn next_frame(before: Instant) -> Instant {
     // The screen sets the pace. This is for when it does not, such as while it is off.
     if before.elapsed() < Duration::from_millis(2) {
         thread::sleep(Duration::from_millis(3));
     }
     Instant::now()
-}
-
-/// Opens the switcher, moves through it and goes back, without touching anything else on the PC.
-#[cfg(feature = "simulate")]
-pub fn try_out() {
-    let switcher = Switcher::start();
-    let wait = |ms| thread::sleep(Duration::from_millis(ms));
-    wait(1500);
-    switcher.open();
-    wait(1200);
-    for direction in [-1, 1, 1, 1, -1] {
-        switcher.step(direction);
-        wait(450);
-    }
-    switcher.cancel();
-    wait(600);
-}
-
-#[cfg(feature = "simulate")]
-fn films() -> bool {
-    std::env::var_os("TOUCHPAD_FRAMES").is_some()
-}
-
-/// While frames are saved, moves happen at fixed frames.
-#[cfg(feature = "simulate")]
-fn script(frame: i32) -> Option<Ask> {
-    match frame {
-        30 | 62 | 70 => Some(Ask::Step(1)),
-        92 => Some(Ask::Step(-1)),
-        122 => Some(Ask::Pick),
-        _ => None,
-    }
-    .filter(|_| films())
-}
-
-/// With TOUCHPAD_FRAMES set, every frame counts as a 60th of a second, however long it took.
-#[cfg(feature = "simulate")]
-fn next_frame(before: Instant) -> Instant {
-    if films() {
-        before + Duration::from_micros(16_667)
-    } else {
-        Instant::now()
-    }
-}
-
-/// Saves what is drawn as raw pixels in the folder that TOUCHPAD_FRAMES names.
-#[cfg(feature = "simulate")]
-fn save_frame(target: &Target, painter: &Painter, number: i32) {
-    if let Some(folder) = std::env::var_os("TOUCHPAD_FRAMES") {
-        let picture = target.read_back(painter).expect("the frame can be read");
-        let name = format!("{number:04}-{}x{}.bgra", picture.width, picture.height);
-        std::fs::write(std::path::Path::new(&folder).join(name), picture.pixels)
-            .expect("the frame can be saved");
-    }
 }
 
 /// Everything that is the same for all windows in one frame.
