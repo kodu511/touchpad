@@ -16,10 +16,13 @@ use std::{
 };
 
 use windows::Win32::{
-    Foundation::{HWND, RECT},
-    Graphics::Gdi::{BitBlt, CAPTUREBLT, GetDC, ReleaseDC, SRCCOPY},
+    Foundation::{HWND, POINT, RECT},
+    Graphics::Gdi::{
+        BitBlt, CAPTUREBLT, GetDC, HMONITOR, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY,
+        MonitorFromPoint, MonitorFromRect, MonitorFromWindow, ReleaseDC, SRCCOPY,
+    },
     System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize, RoUninitialize},
-    UI::WindowsAndMessaging::IsZoomed,
+    UI::WindowsAndMessaging::{GetForegroundWindow, IsZoomed},
 };
 
 use crate::live_switcher::motion::{
@@ -81,25 +84,28 @@ fn run(asks: &Receiver<Ask>, point: Option<(i32, i32)>, previews: &Shared) {
 }
 
 fn run_switcher(asks: &Receiver<Ask>, point: Option<(i32, i32)>, previews: &Shared) {
-    // Made ahead, so that the first press opens the switcher at once.
-    let mut painter = Painter::new()
+    // Made ahead, so that the first press opens the switcher at once. It opens
+    // on the screen of the window in front most of the time.
+    let mut painter = Painter::new(likely_screen(point))
         .inspect_err(|e| eprintln!("switcher: {e}"))
         .ok();
     let mut pending = Vec::new();
     while !pending.is_empty() || wait_for_open(asks, previews) {
-        if painter.is_none() {
-            painter = Painter::new()
-                .inspect_err(|e| eprintln!("switcher: {e}"))
-                .ok();
+        if let Err(e) = show(&mut painter, asks, &mut pending, point, previews) {
+            eprintln!("switcher: {e}");
+            previews::lock(previews).clear();
+            painter = None; // the graphics driver may have restarted
+        } else if let Some(painter) = &painter {
+            painter.idle();
         }
-        if let Some(ready) = &painter {
-            if let Err(e) = show(ready, asks, &mut pending, point, previews) {
-                eprintln!("switcher: {e}");
-                previews::lock(previews).clear();
-                painter = None; // the graphics driver may have restarted
-            } else {
-                ready.idle();
-            }
+    }
+}
+
+fn likely_screen(point: Option<(i32, i32)>) -> HMONITOR {
+    unsafe {
+        match point {
+            Some((x, y)) => MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTOPRIMARY),
+            None => MonitorFromWindow(GetForegroundWindow(), MONITOR_DEFAULTTOPRIMARY),
         }
     }
 }
@@ -119,6 +125,17 @@ fn wait_for_open(asks: &Receiver<Ask>, previews: &Shared) -> bool {
             Err(RecvTimeoutError::Disconnected) => return false,
             Err(RecvTimeoutError::Timeout) => previews::lock(previews).prune(open::owner),
         }
+    }
+}
+
+/// The painter for a screen, made again if its graphics card is another one.
+fn painter_for(painter: &mut Option<Painter>, screen: HMONITOR) -> Result<&Painter, String> {
+    if painter.as_ref().is_some_and(|ready| !ready.suits(screen)) {
+        *painter = None;
+    }
+    match painter {
+        Some(ready) => Ok(ready),
+        None => Ok(painter.insert(Painter::new(screen)?)),
     }
 }
 
@@ -285,7 +302,7 @@ struct Closing {
 }
 
 fn show(
-    painter: &Painter,
+    painter: &mut Option<Painter>,
     asks: &Receiver<Ask>,
     pending: &mut Vec<Ask>,
     point: Option<(i32, i32)>,
@@ -301,6 +318,9 @@ fn show(
         return Ok(());
     }
     let screen = monitor.area;
+    let painter = painter_for(painter, unsafe {
+        MonitorFromRect(&screen, MONITOR_DEFAULTTONEAREST)
+    })?;
     let mut shot = screenshot(screen).ok_or("could not copy the screen")?;
     // What the screen shows where a window blocks capture is what is behind it,
     // so that part must not become the window's picture.

@@ -7,8 +7,8 @@ use ::windows::{
         Foundation::{COLORREF, HMODULE, HWND, LPARAM, LRESULT, RECT, WPARAM},
         Graphics::{
             Direct3D::{
-                D3D_DRIVER_TYPE, D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP,
-                D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP,
+                D3D_DRIVER_TYPE, D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_UNKNOWN,
+                D3D_DRIVER_TYPE_WARP, D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP,
                 Fxc::{D3DCOMPILE_OPTIMIZATION_LEVEL3, D3DCompile},
                 ID3DBlob,
             },
@@ -22,10 +22,12 @@ use ::windows::{
                     DXGI_ALPHA_MODE_IGNORE, DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM,
                     DXGI_FORMAT_B8G8R8A8_UNORM_SRGB, DXGI_SAMPLE_DESC,
                 },
-                DXGI_PRESENT, DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1,
-                DXGI_SWAP_EFFECT_FLIP_DISCARD, DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIDevice1,
-                IDXGIDevice3, IDXGIFactory2, IDXGISwapChain1,
+                CreateDXGIFactory1, DXGI_PRESENT, DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1,
+                DXGI_SWAP_EFFECT_FLIP_DISCARD, DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIAdapter,
+                IDXGIAdapter1, IDXGIDevice1, IDXGIDevice3, IDXGIFactory1, IDXGIFactory2,
+                IDXGISwapChain1,
             },
+            Gdi::HMONITOR,
         },
         System::LibraryLoader::GetModuleHandleW,
         UI::WindowsAndMessaging::{
@@ -107,6 +109,8 @@ pub struct Painter {
     sampler: ID3D11SamplerState,
     blend: ID3D11BlendState,
     blank: Texture,
+    /// The graphics card of the screen, if one drives it.
+    screen_card: Option<(u32, i32)>,
 }
 
 fn compile(entry: PCSTR, target: PCSTR) -> std::result::Result<Vec<u8>, String> {
@@ -145,12 +149,32 @@ fn made<T>(value: Option<T>) -> T {
     value.expect("Direct3D made it")
 }
 
-pub(crate) fn create_device() -> Result<(ID3D11Device, ID3D11DeviceContext)> {
-    let start = |kind: D3D_DRIVER_TYPE| -> Result<_> {
+/// The graphics card that drives a screen. Drawing on another one copies every
+/// frame from card to card, which on a laptop can halve the frame rate or worse.
+fn card_of(screen: HMONITOR) -> Option<IDXGIAdapter1> {
+    let factory: IDXGIFactory1 = unsafe { CreateDXGIFactory1() }.ok()?;
+    (0..)
+        .map_while(|i| unsafe { factory.EnumAdapters1(i) }.ok())
+        .find(|card| {
+            (0..)
+                .map_while(|i| unsafe { card.EnumOutputs(i) }.ok())
+                .any(|output| unsafe { output.GetDesc() }.is_ok_and(|o| o.Monitor == screen))
+        })
+}
+
+/// What tells one graphics card from another while Windows runs.
+fn name_of(card: &IDXGIAdapter1) -> Option<(u32, i32)> {
+    let card = unsafe { card.GetDesc1() }.ok()?.AdapterLuid;
+    Some((card.LowPart, card.HighPart))
+}
+
+fn create_device(card: Option<&IDXGIAdapter1>) -> Result<(ID3D11Device, ID3D11DeviceContext)> {
+    let start = |card: Option<&IDXGIAdapter1>, kind: D3D_DRIVER_TYPE| -> Result<_> {
         let (mut device, mut context) = (None, None);
         unsafe {
             D3D11CreateDevice(
-                None,
+                card.and_then(|card| card.cast::<IDXGIAdapter>().ok())
+                    .as_ref(),
                 kind,
                 HMODULE::default(),
                 D3D11_CREATE_DEVICE_BGRA_SUPPORT,
@@ -163,13 +187,26 @@ pub(crate) fn create_device() -> Result<(ID3D11Device, ID3D11DeviceContext)> {
         }
         Ok((made(device), made(context)))
     };
-    start(D3D_DRIVER_TYPE_HARDWARE).or_else(|_| start(D3D_DRIVER_TYPE_WARP))
+    match card {
+        // A card that was chosen has no driver type of its own.
+        Some(card) => start(Some(card), D3D_DRIVER_TYPE_UNKNOWN)
+            .or_else(|_| start(None, D3D_DRIVER_TYPE_HARDWARE)),
+        None => start(None, D3D_DRIVER_TYPE_HARDWARE),
+    }
+    .or_else(|_| start(None, D3D_DRIVER_TYPE_WARP))
 }
 
 impl Painter {
-    pub fn new() -> std::result::Result<Self, String> {
+    /// Whether this painter draws on the graphics card of `screen`.
+    pub fn suits(&self, screen: HMONITOR) -> bool {
+        self.screen_card == card_of(screen).as_ref().and_then(name_of)
+    }
+
+    /// A painter for the screen `screen`.
+    pub fn new(screen: HMONITOR) -> std::result::Result<Self, String> {
         let text = |e: ::windows::core::Error| e.to_string();
-        let (device, context) = create_device().map_err(text)?;
+        let card_of_screen = card_of(screen);
+        let (device, context) = create_device(card_of_screen.as_ref()).map_err(text)?;
         let vertex = compile(s!("corner"), s!("vs_5_0"))?;
         let pixel = |entry| -> std::result::Result<_, String> {
             let mut shader = None;
@@ -236,6 +273,7 @@ impl Painter {
         let blank =
             upload(&device, &context, white.width, white.height, &white.pixels).map_err(text)?;
         Ok(Self {
+            screen_card: card_of_screen.as_ref().and_then(name_of),
             device,
             context,
             corner: made(corner),
