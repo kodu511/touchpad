@@ -67,12 +67,11 @@ mod tests {
     use windows::Win32::UI::Input::KeyboardAndMouse::VIRTUAL_KEY;
     use windows::Win32::UI::Input::RIM_TYPEHID;
     use windows::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DestroyWindow, DispatchMessageW, HWND_MESSAGE, MSG, PM_REMOVE,
-        PeekMessageW, WINDOW_EX_STYLE, WINDOW_STYLE, WM_INPUT,
+        DestroyWindow, DispatchMessageW, MSG, PM_REMOVE, PeekMessageW, WM_INPUT,
     };
-    use windows::core::w;
 
     use super::*;
+    use crate::app::message_window;
     use crate::keys;
 
     #[test]
@@ -98,23 +97,7 @@ mod tests {
     #[test]
     #[ignore = "sends a key without a meaning to the program in front"]
     fn an_injected_key_is_not_typing() {
-        let window = unsafe {
-            CreateWindowExW(
-                WINDOW_EX_STYLE(0),
-                w!("STATIC"),
-                None,
-                WINDOW_STYLE(0),
-                0,
-                0,
-                0,
-                0,
-                Some(HWND_MESSAGE),
-                None,
-                None,
-                None,
-            )
-        }
-        .unwrap();
+        let window = message_window().unwrap();
         register(window).unwrap();
         keys::press(&[VIRTUAL_KEY(0xE8)]);
 

@@ -16,6 +16,14 @@ pub trait Level {
     fn toggle_mute(&mut self) -> Result<bool> {
         Err(E_NOTIMPL.into())
     }
+    /// Whether the sound is off. Only the volume can be.
+    fn is_muted(&mut self) -> Result<bool> {
+        Ok(false)
+    }
+    /// Switches the sound on if it is off.
+    fn unmute(&mut self) -> Result<()> {
+        Ok(())
+    }
 }
 
 /// Movement the worker has not applied yet.
@@ -116,7 +124,11 @@ fn run<L: Level>(
             Ok(false) => {}
             Err(e) => eprintln!("{name} failed: {e}"),
         }
-        show(*level);
+        let muted = device.is_muted().unwrap_or_else(|e| {
+            eprintln!("{name} failed: {e}");
+            false
+        });
+        show(if muted { 0.0 } else { *level });
     }
 }
 
@@ -145,12 +157,16 @@ fn mute(device: &mut impl Level, times: u32) -> Result<bool> {
 /// Returns whether the level changed.
 fn apply(device: &mut impl Level, level: &mut f64, delta: f64) -> Result<bool> {
     let next = (*level + delta).clamp(0.0, 1.0);
-    if next == *level {
-        return Ok(false);
+    let changed = next != *level;
+    if changed {
+        device.set(next)?;
+        *level = next;
     }
-    device.set(next)?;
-    *level = next;
-    Ok(true)
+    // Sliding up brings the sound back, also when the level is at its limit.
+    if delta > 0.0 {
+        device.unmute()?;
+    }
+    Ok(changed)
 }
 
 #[cfg(test)]
@@ -197,27 +213,75 @@ mod tests {
     }
 
     struct Speaker {
+        level: f64,
         muted: bool,
     }
 
     impl Level for Speaker {
         fn get(&mut self) -> Result<f64> {
-            Ok(0.4)
+            Ok(self.level)
         }
-        fn set(&mut self, _: f64) -> Result<()> {
+        fn set(&mut self, level: f64) -> Result<()> {
+            self.level = level;
             Ok(())
         }
         fn toggle_mute(&mut self) -> Result<bool> {
             self.muted = !self.muted;
             Ok(self.muted)
         }
+        fn is_muted(&mut self) -> Result<bool> {
+            Ok(self.muted)
+        }
+        fn unmute(&mut self) -> Result<()> {
+            self.muted = false;
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn sliding_up_switches_the_sound_on_even_at_the_limit() {
+        for (start, delta, muted) in [(0.5, -0.25, true), (0.5, 0.25, false), (1.0, 0.25, false)] {
+            let mut device = Speaker {
+                level: start,
+                muted: true,
+            };
+            let mut level = start;
+            apply(&mut device, &mut level, delta).unwrap();
+            assert_eq!(device.muted, muted, "from {start} by {delta}");
+        }
+    }
+
+    #[test]
+    fn a_slide_while_muted_shows_nothing_until_it_goes_up() {
+        let (sender, receiver) = mpsc::channel();
+        let show = move |level| sender.send(level).unwrap();
+        let open = || {
+            Ok(Speaker {
+                level: 0.5,
+                muted: true,
+            })
+        };
+        let slider = Slider::spawn("volume", open, show);
+        let shown = || receiver.recv_timeout(Duration::from_secs(5)).unwrap();
+        slider.begin();
+        assert_eq!(shown(), 0.0);
+        slider.add(-0.25, Instant::now());
+        assert_eq!(shown(), 0.0);
+        slider.add(0.5, Instant::now());
+        assert_eq!(shown(), 0.75);
     }
 
     #[test]
     fn muting_shows_nothing_left_and_unmuting_shows_the_level() {
         let (sender, receiver) = mpsc::channel();
         let show = move |level| sender.send(level).unwrap();
-        let slider = Slider::spawn("volume", || Ok(Speaker { muted: false }), show);
+        let open = || {
+            Ok(Speaker {
+                level: 0.4,
+                muted: false,
+            })
+        };
+        let slider = Slider::spawn("volume", open, show);
         let shown = || receiver.recv_timeout(Duration::from_secs(5)).unwrap();
         for expected in [0.0, 0.4, 0.0] {
             slider.toggle_mute();

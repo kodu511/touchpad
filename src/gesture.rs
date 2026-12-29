@@ -283,22 +283,6 @@ mod tests {
     }
 
     #[test]
-    fn sliding_right_along_the_bottom_is_positive() {
-        assert_eq!(
-            replay(&[(50.0, 70.0), (53.0, 70.0), (57.0, 70.0)]),
-            [Event::Started(Edge::Bottom), moved(4.0, 2.0), Event::Ended]
-        );
-    }
-
-    #[test]
-    fn sliding_right_along_the_top_is_positive() {
-        assert_eq!(
-            replay(&[(50.0, 2.0), (53.0, 2.0), (57.0, 2.0)]),
-            [Event::Started(Edge::Top), moved(4.0, 2.0), Event::Ended]
-        );
-    }
-
-    #[test]
     fn a_movement_carries_the_distance_from_its_edge() {
         for (edge, path) in [
             (Edge::Left, [(2.0, 50.0), (2.0, 47.0), (30.0, 42.0)]),

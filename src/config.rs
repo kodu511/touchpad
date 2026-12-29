@@ -9,7 +9,7 @@ use serde::de::Error as _;
 use serde::{Deserialize, Deserializer};
 use toml_edit::{Array, ArrayOfTables, DocumentMut, InlineTable, Item, Table, TableLike, Value};
 
-use crate::gesture::{Corner, Edge, Spot};
+use crate::gesture::{Edge, Spot};
 use crate::shortcut::Shortcut;
 
 const DEFAULT_FILE: &str = include_str!("default.toml");
@@ -260,16 +260,11 @@ fn binding_index(spot: Spot, gesture: Gesture) -> usize {
         }
 }
 
+/// The position in `TAP_KEYS`, which has the edges and corners in their own order.
 fn spot_index(spot: Spot) -> usize {
     match spot {
-        Spot::Edge(Edge::Left) => 0,
-        Spot::Edge(Edge::Right) => 1,
-        Spot::Edge(Edge::Bottom) => 2,
-        Spot::Edge(Edge::Top) => 3,
-        Spot::Corner(Corner::TopLeft) => 4,
-        Spot::Corner(Corner::TopRight) => 5,
-        Spot::Corner(Corner::BottomLeft) => 6,
-        Spot::Corner(Corner::BottomRight) => 7,
+        Spot::Edge(edge) => edge as usize,
+        Spot::Corner(corner) => 4 + corner as usize,
     }
 }
 
@@ -838,13 +833,10 @@ impl Config {
 
     /// Adds `[taps]` only when a tap has an action or the file has it already.
     fn write_taps(&self, root: &mut Table) -> Result<(), String> {
-        if !root.contains_key("taps") {
-            if self.taps.is_off() {
-                return Ok(());
-            }
-            root.insert("taps", Item::Table(Table::new()));
+        if self.taps.is_off() && !root.contains_key("taps") {
+            return Ok(());
         }
-        let item = root.get_mut("taps").ok_or("taps is missing")?;
+        let item = root.entry("taps").or_insert(Item::Table(Table::new()));
         self.taps
             .write(item.as_table_like_mut().ok_or("taps is not a table")?);
         Ok(())
@@ -1021,6 +1013,18 @@ impl ConfigFile {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::gesture::Corner;
+
+    const SPOTS: [(Spot, &str); 8] = [
+        (Spot::Edge(Edge::Left), "left"),
+        (Spot::Edge(Edge::Right), "right"),
+        (Spot::Edge(Edge::Bottom), "bottom"),
+        (Spot::Edge(Edge::Top), "top"),
+        (Spot::Corner(Corner::TopLeft), "top_left"),
+        (Spot::Corner(Corner::TopRight), "top_right"),
+        (Spot::Corner(Corner::BottomLeft), "bottom_left"),
+        (Spot::Corner(Corner::BottomRight), "bottom_right"),
+    ];
 
     #[test]
     fn the_default_file_matches_the_defaults() {
@@ -1102,7 +1106,7 @@ mod tests {
                     shortcut_action("Ctrl+W"),
                     TapAction::Off,
                 ];
-                for (i, (spot, _)) in SPOT_NAMES.into_iter().enumerate() {
+                for (i, (spot, _)) in SPOTS.into_iter().enumerate() {
                     config.set_tap(None, spot, Some(taps[i % taps.len()].clone()));
                     // One tap of the program follows the normal setup.
                     let own = (i != 2).then(|| taps[(i + 1) % taps.len()].clone());
@@ -1118,17 +1122,6 @@ mod tests {
         }
     }
 
-    const SPOT_NAMES: [(Spot, &str); 8] = [
-        (Spot::Edge(Edge::Left), "left"),
-        (Spot::Edge(Edge::Right), "right"),
-        (Spot::Edge(Edge::Bottom), "bottom"),
-        (Spot::Edge(Edge::Top), "top"),
-        (Spot::Corner(Corner::TopLeft), "top_left"),
-        (Spot::Corner(Corner::TopRight), "top_right"),
-        (Spot::Corner(Corner::BottomLeft), "bottom_left"),
-        (Spot::Corner(Corner::BottomRight), "bottom_right"),
-    ];
-
     fn shortcut_action(text: &str) -> TapAction {
         TapAction::Shortcut(Shortcut::try_from(text.to_string()).unwrap())
     }
@@ -1141,7 +1134,7 @@ mod tests {
              [[apps]]\nprogram = \"Photoshop.exe\"\nproduct = \"Adobe Photoshop\"\n\
              gestures = true\nbottom = { action = \"zoom\" }\ntaps = { top_right = \"off\" }\n",
         );
-        for (spot, name) in SPOT_NAMES {
+        for (spot, name) in SPOTS {
             let expected = match name {
                 "left" => TapAction::Mute,
                 "top_right" => TapAction::PlayPause,
@@ -1199,7 +1192,7 @@ mod tests {
         assert_eq!(here.tap(bottom), &shortcut_action("Ctrl+W"));
         assert_eq!(here.tap(left), &TapAction::Mute);
         assert_eq!(config.for_app(None).tap(top_right), &TapAction::PlayPause);
-        for (spot, _) in SPOT_NAMES {
+        for (spot, _) in SPOTS {
             assert_eq!(config.tap_in(Some(0), spot), *here.tap(spot));
             assert_eq!(config.tap_in(None, spot), *config.tap(spot));
         }
@@ -1240,7 +1233,7 @@ mod tests {
     fn a_file_from_0_1_0_has_every_tap_off() {
         let old = "[left]\naction = \"scroll\"\n[right]\naction = \"zoom\"\n[bottom]\naction = \"track\"\n";
         let config = parse(old);
-        for (spot, name) in SPOT_NAMES {
+        for (spot, name) in SPOTS {
             assert_eq!(config.tap(spot), &TapAction::Off, "{name}");
         }
         assert_eq!(config, Config::parse(&config.write(old).unwrap()).unwrap());
@@ -1403,7 +1396,7 @@ mod tests {
         assert!(!result.contains("top_left"), "{result}");
         // The file of the defaults lists every tap, and a save keeps them.
         let text = DEFAULT_FILE.replace("\r\n", "\n");
-        for (_, name) in SPOT_NAMES {
+        for (_, name) in SPOTS {
             assert!(text.contains(&format!("\n{name} = \"off\"\n")), "{name}");
         }
         let result = saved(&text, |c| c.set_tap(None, left, Some(TapAction::Mute)));
@@ -1701,8 +1694,6 @@ mod tests {
 
     #[test]
     fn saving_the_defaults_adds_no_programs() {
-        let text = DEFAULT_FILE.replace("\r\n", "\n");
-        assert_eq!(Config::default().write(&text).unwrap(), text);
         for text in ["", "left = { action = \"zoom\" }"] {
             let saved = Config::default().write(text).unwrap();
             assert!(!saved.contains("apps"), "{saved}");

@@ -45,7 +45,6 @@ def read(path):
                 if touch is None:
                     continue
                 touch["up"] = at
-                touch["made_up"] = int(rest[1])
                 touch["pressed"] |= pressed
                 touch["fingers"] = max(touch["fingers"], len(contacts))
                 touch["palm"] |= any(c[3] == "0" for c in contacts)
@@ -60,7 +59,7 @@ def read(path):
                     step["moves"] += 1
                 elif rest[2].endswith("-down"):
                     event = {
-                        "at": at, "made": int(rest[1]), "button": rest[2][:-5],
+                        "at": at, "button": rest[2][:-5],
                         "flags": rest[5], "extra": rest[6], "blocked": rest[7] == "1",
                     }
                     owner = owner_of(step["touches"], at, touch)

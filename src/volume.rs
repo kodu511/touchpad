@@ -42,14 +42,9 @@ impl Level for Volume {
 
     fn set(&mut self, level: f64) -> Result<()> {
         unsafe {
-            let raised = level as f32 > self.endpoint.GetMasterVolumeLevelScalar()?;
             self.endpoint
-                .SetMasterVolumeLevelScalar(level as f32, std::ptr::null())?;
-            if raised && self.endpoint.GetMute()?.as_bool() {
-                self.endpoint.SetMute(false, std::ptr::null())?;
-            }
+                .SetMasterVolumeLevelScalar(level as f32, std::ptr::null())
         }
-        Ok(())
     }
 
     fn toggle_mute(&mut self) -> Result<bool> {
@@ -58,5 +53,13 @@ impl Level for Volume {
             self.endpoint.SetMute(muted, std::ptr::null())?;
             Ok(muted)
         }
+    }
+
+    fn is_muted(&mut self) -> Result<bool> {
+        Ok(unsafe { self.endpoint.GetMute()? }.as_bool())
+    }
+
+    fn unmute(&mut self) -> Result<()> {
+        unsafe { self.endpoint.SetMute(false, std::ptr::null()) }
     }
 }

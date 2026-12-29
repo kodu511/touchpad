@@ -6,8 +6,9 @@ use std::time::Instant;
 
 use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, HC_ACTION, HHOOK, MSLLHOOKSTRUCT, SetWindowsHookExW, UnhookWindowsHookEx,
-    WH_MOUSE_LL, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_RBUTTONDOWN, WM_RBUTTONUP,
+    CallNextHookEx, HC_ACTION, HHOOK, HOOKPROC, MSLLHOOKSTRUCT, SetWindowsHookExW,
+    UnhookWindowsHookEx, WH_MOUSE_LL, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_RBUTTONDOWN,
+    WM_RBUTTONUP,
 };
 use windows::core::Result;
 
@@ -25,17 +26,29 @@ pub fn with_taps<T>(with: impl FnOnce(&mut Taps) -> T) -> T {
     TAPS.with_borrow_mut(with)
 }
 
-/// Keeps the clicks that belong to taps from Windows until it is dropped. The
-/// thread that creates this must keep running a message loop.
-pub struct ClickBlock(HHOOK);
+/// A mouse hook that works until it is dropped. Windows also removes it when the
+/// process exits, so a crash cannot leave the cursor stuck.
+///
+/// The thread that creates this must keep running a message loop.
+pub struct MouseHook(HHOOK);
 
-impl ClickBlock {
-    pub fn start() -> Result<Self> {
-        unsafe { SetWindowsHookExW(WH_MOUSE_LL, Some(block_clicks), None, 0) }.map(Self)
+impl MouseHook {
+    /// Keeps the clicks that belong to taps from Windows.
+    pub fn block_clicks() -> Result<Self> {
+        Self::start(Some(block_clicks))
+    }
+
+    /// Discards mouse movement.
+    pub fn freeze() -> Result<Self> {
+        Self::start(Some(discard_movement))
+    }
+
+    fn start(run: HOOKPROC) -> Result<Self> {
+        unsafe { SetWindowsHookExW(WH_MOUSE_LL, run, None, 0) }.map(Self)
     }
 }
 
-impl Drop for ClickBlock {
+impl Drop for MouseHook {
     fn drop(&mut self) {
         let _ = unsafe { UnhookWindowsHookEx(self.0) };
     }
@@ -70,24 +83,6 @@ fn is_kept(message: u32) -> bool {
             }
         })
     })
-}
-
-/// Discards mouse movement until it is dropped. Windows also removes the hook
-/// when the process exits, so a crash cannot leave the cursor stuck.
-///
-/// The thread that creates this must keep running a message loop.
-pub struct Freeze(HHOOK);
-
-impl Freeze {
-    pub fn start() -> Result<Self> {
-        unsafe { SetWindowsHookExW(WH_MOUSE_LL, Some(discard_movement), None, 0) }.map(Self)
-    }
-}
-
-impl Drop for Freeze {
-    fn drop(&mut self) {
-        let _ = unsafe { UnhookWindowsHookEx(self.0) };
-    }
 }
 
 unsafe extern "system" fn discard_movement(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {

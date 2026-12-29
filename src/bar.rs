@@ -6,15 +6,14 @@ use std::sync::mpsc;
 use std::thread;
 
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
-use windows::Win32::Graphics::Gdi::{
-    GetMonitorInfoW, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint,
-};
-use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
+use windows::Win32::Graphics::Gdi::{MONITOR_DEFAULTTOPRIMARY, MonitorFromPoint};
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{Result, w};
 
-use crate::canvas::{Align, Canvas, Rect, Style};
+use crate::canvas::{Align, Canvas, Style, rect};
+use crate::display;
 use crate::gesture::Edge;
+use crate::switcher::create_window;
 
 /// How long the bar stays after the finger lifts.
 const LINGER_MS: u32 = 1000;
@@ -69,7 +68,7 @@ impl Bar {
     pub fn spawn() -> Self {
         let (sender, receiver) = mpsc::channel();
         thread::spawn(move || {
-            match create_window() {
+            match create_window(w!("TouchpadLevelBar"), Some(on_message)) {
                 Ok(window) => sender.send(window.0 as isize).unwrap(),
                 Err(e) => {
                     eprintln!("The level bar is not available: {e}");
@@ -158,32 +157,6 @@ thread_local! {
     };
 }
 
-fn create_window() -> Result<HWND> {
-    let class = WNDCLASSW {
-        lpfnWndProc: Some(on_message),
-        lpszClassName: w!("TouchpadLevelBar"),
-        ..Default::default()
-    };
-    unsafe {
-        RegisterClassW(&class);
-        CreateWindowExW(
-            // Never takes focus or clicks, and stays out of Alt+Tab.
-            WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
-            class.lpszClassName,
-            None,
-            WS_POPUP,
-            0,
-            0,
-            0,
-            0,
-            None,
-            None,
-            None,
-            None,
-        )
-    }
-}
-
 extern "system" fn on_message(
     window: HWND,
     message: u32,
@@ -270,19 +243,12 @@ fn show(window: HWND, edge: Edge, source: Source, value: usize) -> Result<()> {
 
 /// Returns the area without the taskbar, and the scaling.
 fn screen() -> Result<(RECT, f32)> {
-    let mut info = MONITORINFO {
-        cbSize: size_of::<MONITORINFO>() as u32,
-        ..Default::default()
-    };
-    let (mut dpi, mut unused) = (96, 96);
-    unsafe {
-        let mut cursor = POINT::default();
+    let mut cursor = POINT::default();
+    let monitor = unsafe {
         GetCursorPos(&mut cursor)?;
-        let monitor = MonitorFromPoint(cursor, MONITOR_DEFAULTTOPRIMARY);
-        GetMonitorInfoW(monitor, &mut info).ok()?;
-        GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi, &mut unused)?;
-    }
-    Ok((info.rcWork, dpi as f32 / 96.0))
+        MonitorFromPoint(cursor, MONITOR_DEFAULTTOPRIMARY)
+    };
+    Ok((display::info(monitor)?.rcWork, display::scale(monitor)?))
 }
 
 fn draw(edge: Edge, source: Source, value: usize, scale: f32) -> Canvas {
@@ -307,12 +273,7 @@ fn draw(edge: Edge, source: Source, value: usize, scale: f32) -> Canvas {
         (long, SHORT)
     };
     let mut canvas = Canvas::new((w * scale).round() as i32, (h * scale).round() as i32);
-    let rect = |x: f32, y: f32, w: f32, h: f32| Rect {
-        x: x * scale,
-        y: y * scale,
-        w: w * scale,
-        h: h * scale,
-    };
+    let rect = |x, y, w, h| rect(x, y, w, h).times(scale);
 
     canvas.fill(rect(0.0, 0.0, w, h), 12.0 * scale, BACKGROUND);
     let (number, icon, track, fill) = if vertical {
@@ -348,7 +309,6 @@ fn draw(edge: Edge, source: Source, value: usize, scale: f32) -> Canvas {
         font,
         size: size * scale,
         align: Align::Center,
-        wrap: false,
     };
     // An hour or more in digits is wider than a percentage.
     let size = if video && vertical { 11.0 } else { 13.0 };
@@ -365,17 +325,11 @@ fn draw_no_track(forward: bool, scale: f32) -> Canvas {
     } else {
         ("No previous track", "\u{E892}")
     };
-    let rect = |x: f32, w: f32| Rect {
-        x: x * scale,
-        y: 0.0,
-        w: w * scale,
-        h: SHORT * scale,
-    };
+    let rect = |x, w| rect(x, 0.0, w, SHORT).times(scale);
     let style = |font, size: f32| Style {
         font,
         size: size * scale,
         align: Align::Center,
-        wrap: false,
     };
     let size = |length: f32| (length * scale).round() as i32;
     let mut canvas = Canvas::new(size(LONG_MESSAGE), size(SHORT));
@@ -425,7 +379,6 @@ mod tests {
     #[test]
     #[ignore = "writes files"]
     fn preview() {
-        std::fs::create_dir_all("target/preview").unwrap();
         let mut pictures = vec![
             ("no-next", draw_no_track(true, 1.0)),
             ("no-previous", draw_no_track(false, 2.0)),
@@ -449,13 +402,7 @@ mod tests {
             pictures.push((name, draw(edge, source, value, scale)));
         }
         for (name, canvas) in pictures {
-            let bytes: Vec<u8> = canvas
-                .pixels()
-                .iter()
-                .flat_map(|p| p.to_le_bytes())
-                .collect();
-            let size = format!("{name}-{}x{}.bgra", canvas.width, canvas.height);
-            std::fs::write(format!("target/preview/{size}"), bytes).unwrap();
+            canvas.save_preview(name);
         }
     }
 }

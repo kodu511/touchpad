@@ -7,19 +7,17 @@ use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    GetMonitorInfoW, HMONITOR, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint,
-    MonitorFromRect,
+    HMONITOR, MONITOR_DEFAULTTOPRIMARY, MonitorFromPoint, MonitorFromRect,
 };
-use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::WindowsAndMessaging::*;
-use windows::core::{Result, w};
+use windows::core::{PCWSTR, Result, w};
 
 use super::Place;
 use super::loader::{Loaded, Loader, NO_PICTURE, picture_size};
 use super::render::{Renderer, Texture};
 use super::scene::{Card, Scene, card_size};
 use super::windows::{self as open, Window};
-use crate::theme;
+use crate::{display, theme};
 
 /// Wakes the thread after a command or a picture was sent.
 const WM_WAKE: u32 = WM_APP;
@@ -50,7 +48,7 @@ pub struct Switcher {
 }
 
 impl Switcher {
-    /// Starts the thread. It makes nothing for the GPU yet.
+    /// Starts the thread. It draws nothing yet.
     pub fn spawn() -> Self {
         Self::spawn_at(None)
     }
@@ -59,13 +57,15 @@ impl Switcher {
     pub(super) fn spawn_at(point: Option<(i32, i32)>) -> Self {
         let (commands, received) = mpsc::channel();
         let (ready, window) = mpsc::channel();
-        thread::spawn(move || match create_window() {
-            Ok(window) => {
-                let _ = ready.send(window.0 as isize);
-                Overlay::new(window, received, point).run();
-            }
-            Err(e) => eprintln!("The window switcher is not available: {e}"),
-        });
+        thread::spawn(
+            move || match create_window(w!("TouchpadSwitcher"), Some(on_message)) {
+                Ok(window) => {
+                    let _ = ready.send(window.0 as isize);
+                    Overlay::new(window, received, point).run();
+                }
+                Err(e) => eprintln!("The window switcher is not available: {e}"),
+            },
+        );
         // Zero makes every wake-up a message to no window.
         Self {
             commands,
@@ -73,7 +73,8 @@ impl Switcher {
         }
     }
 
-    /// A finger landed where a slide could open the deck, so the GPU parts get ready.
+    /// A finger landed where a slide could open the deck, so the first picture
+    /// gets ready.
     pub fn prepare(&self) {
         self.send(Command::Prepare);
     }
@@ -111,17 +112,17 @@ pub(super) fn wake(window: isize) {
     }
 }
 
-fn create_window() -> Result<HWND> {
+/// Creates a hidden window for showing something over all others.
+pub fn create_window(name: PCWSTR, on_message: WNDPROC) -> Result<HWND> {
     let class = WNDCLASSW {
-        lpfnWndProc: Some(on_message),
-        lpszClassName: w!("TouchpadSwitcher"),
+        lpfnWndProc: on_message,
+        lpszClassName: name,
         ..Default::default()
     };
     unsafe {
         RegisterClassW(&class);
-        let window = CreateWindowExW(
-            // Never takes focus or clicks, stays out of Alt+Tab, and blends
-            // per-pixel alpha via DWM.
+        CreateWindowExW(
+            // Never takes focus or clicks, and stays out of Alt+Tab.
             WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
             class.lpszClassName,
             None,
@@ -134,8 +135,7 @@ fn create_window() -> Result<HWND> {
             None,
             None,
             None,
-        )?;
-        Ok(window)
+        )
     }
 }
 
@@ -169,18 +169,9 @@ impl Monitor {
     }
 
     fn read(monitor: HMONITOR) -> Result<Self> {
-        let mut info = MONITORINFO {
-            cbSize: size_of::<MONITORINFO>() as u32,
-            ..Default::default()
-        };
-        let (mut dpi, mut unused) = (96, 96);
-        unsafe {
-            GetMonitorInfoW(monitor, &mut info).ok()?;
-            GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi, &mut unused)?;
-        }
         Ok(Self {
-            area: info.rcMonitor,
-            scale: dpi as f32 / 96.0,
+            area: display::info(monitor)?.rcMonitor,
+            scale: display::scale(monitor)?,
         })
     }
 
@@ -275,7 +266,6 @@ struct Overlay {
     /// A point on the only screen to use, for the demo.
     fixed: Option<(i32, i32)>,
     renderer: Option<Renderer>,
-    size: (u32, u32),
     early: Option<Early>,
     deck: Option<Deck>,
 }
@@ -287,7 +277,6 @@ impl Overlay {
             commands,
             fixed,
             renderer: None,
-            size: (0, 0),
             early: None,
             deck: None,
         }
@@ -312,8 +301,6 @@ impl Overlay {
                 && let Err(e) = self.draw()
             {
                 eprintln!("The window switcher could not draw: {e}");
-                // The GPU may be gone, for example after a driver update.
-                self.renderer = None;
                 self.close();
             }
         }
@@ -343,7 +330,6 @@ impl Overlay {
     fn on_window_message(&mut self, message: &MSG) {
         if message.message == WM_TIMER && message.wParam.0 == FREE_TIMER {
             if self.deck.is_none() {
-                self.renderer = None;
                 self.early = None;
             }
             let _ = unsafe { KillTimer(Some(self.window), FREE_TIMER) };
@@ -364,7 +350,6 @@ impl Overlay {
             Command::Begin => {
                 if let Err(e) = self.begin() {
                     eprintln!("The window switcher could not open: {e}");
-                    self.renderer = None;
                     self.close();
                 }
             }
@@ -444,22 +429,7 @@ impl Overlay {
                 .filter(|front| !front.minimized)
                 .map(|front| Early::take(front, monitor.picture_size(front)));
         }
-        self.free_later();
-    }
-
-    fn free_later(&self) {
         unsafe { SetTimer(Some(self.window), FREE_TIMER, FREE_MS, None) };
-    }
-
-    fn make_renderer(&mut self, monitor: Monitor) -> Result<()> {
-        let size = monitor.size();
-        match &mut self.renderer {
-            Some(_) if self.size == size => {}
-            Some(renderer) => renderer.resize(size)?,
-            None => self.renderer = Some(Renderer::new(Some(self.window), size)?),
-        }
-        self.size = size;
-        Ok(())
     }
 
     fn begin(&mut self) -> Result<()> {
@@ -481,11 +451,10 @@ impl Overlay {
         }
         let from_front = front.is_some();
         let monitor = Monitor::find(self.fixed, from_front.then(|| &windows[0]))?;
-        self.make_renderer(monitor)?;
-        let Some(renderer) = &mut self.renderer else {
-            return Ok(());
-        };
-        renderer.clear(windows.len());
+        let renderer = self
+            .renderer
+            .insert(Renderer::new(Some(self.window), monitor.size())?);
+        renderer.make_room(windows.len());
 
         let cards: Vec<_> = windows.iter().map(|window| monitor.card(window)).collect();
         let size = monitor.size();
@@ -556,7 +525,7 @@ impl Overlay {
             return;
         };
         while let Ok(loaded) = deck.loader.loaded.try_recv() {
-            let result = match loaded {
+            match loaded {
                 Loaded::Picture(index, picture) => {
                     // The user may have moved far away from the card meanwhile.
                     let wanted = deck.loader.wanted(index);
@@ -565,14 +534,9 @@ impl Overlay {
                         renderer.reduce_picture(index, wanted);
                         deck.scene.picture_arrived(index);
                     }
-                    Ok(())
                 }
-                Loaded::Icon(index, icon) => renderer.set_icon(index, &icon),
-                Loaded::Title(index, title) => renderer.set_title(index, &title),
-            };
-            if let Err(e) = result {
-                eprintln!("A window has no picture in the switcher: {e}");
-                continue;
+                Loaded::Icon(index, icon) => renderer.set_icon(index, icon),
+                Loaded::Title(index, title) => renderer.set_title(index, title),
             }
             // What arrives does not move, so this frame has to be asked for.
             deck.last.get_or_insert_with(Instant::now);
