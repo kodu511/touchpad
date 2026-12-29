@@ -48,9 +48,10 @@ pub struct Switcher {
 }
 
 impl Switcher {
-    pub fn start(previews: Shared) -> Self {
+    /// Starts the thread. With a point it shows only the screen that has it.
+    pub fn start(point: Option<(i32, i32)>, previews: Shared) -> Self {
         let (asks, inbox) = channel();
-        thread::spawn(move || run(&inbox, &previews));
+        thread::spawn(move || run(&inbox, point, &previews));
         Self { asks }
     }
 
@@ -70,16 +71,16 @@ impl Switcher {
         let _ = self.asks.send(Ask::Cancel);
     }
 }
-fn run(asks: &Receiver<Ask>, previews: &Shared) {
+fn run(asks: &Receiver<Ask>, point: Option<(i32, i32)>, previews: &Shared) {
     // The switcher uses WinRT for live frames.
     let initialized = unsafe { RoInitialize(RO_INIT_MULTITHREADED) }.is_ok();
-    run_switcher(asks, previews);
+    run_switcher(asks, point, previews);
     if initialized {
         unsafe { RoUninitialize() };
     }
 }
 
-fn run_switcher(asks: &Receiver<Ask>, previews: &Shared) {
+fn run_switcher(asks: &Receiver<Ask>, point: Option<(i32, i32)>, previews: &Shared) {
     // Made ahead, so that the first press opens the switcher at once.
     let mut painter = Painter::new()
         .inspect_err(|e| eprintln!("switcher: {e}"))
@@ -92,7 +93,7 @@ fn run_switcher(asks: &Receiver<Ask>, previews: &Shared) {
                 .ok();
         }
         if let Some(ready) = &painter {
-            if let Err(e) = show(ready, asks, &mut pending, previews) {
+            if let Err(e) = show(ready, asks, &mut pending, point, previews) {
                 eprintln!("switcher: {e}");
                 previews::lock(previews).clear();
                 painter = None; // the graphics driver may have restarted
@@ -287,13 +288,13 @@ fn show(
     painter: &Painter,
     asks: &Receiver<Ask>,
     pending: &mut Vec<Ask>,
+    point: Option<(i32, i32)>,
     previews: &Shared,
 ) -> Result<(), String> {
     let queued = std::mem::take(pending);
     let text = |e: ::windows::core::Error| e.to_string();
     let pressed = Instant::now();
-    let (windows, from_front, monitor) =
-        switcher::survey(crate::display::test_point()).map_err(text)?;
+    let (windows, from_front, monitor) = switcher::survey(point).map_err(text)?;
     previews::lock(previews).prune(open::owner);
     if windows.is_empty() {
         eprintln!("switcher: no windows are open");
@@ -404,7 +405,8 @@ fn show(
                 Ask::Cancel => closing = Some(cancel(&mut row, from_front, now)),
             }
         }
-        if (target.clicked() || now - last_used > UNUSED) && closing.is_none() {
+        target.pump();
+        if now - last_used > UNUSED && closing.is_none() {
             closing = Some(cancel(&mut row, from_front, now));
         }
         // One at a time, as a large picture takes a good part of a frame.
@@ -497,11 +499,10 @@ fn show(
         }
         if ending >= CLOSING {
             eprintln!(
-                "switcher: closed, {slow} of {frames} frames were slow, {live_frames} live frames, {} pictures, {} icons, {} titles, fades: {}",
+                "switcher: closed, {slow} of {frames} frames were slow, {live_frames} live frames, {} pictures, {} icons, {} titles",
                 items.iter().filter(|i| i.picture.is_some()).count(),
                 items.iter().filter(|i| i.icon.is_some()).count(),
                 items.iter().filter(|i| i.title.is_some()).count(),
-                target.can_fade()
             );
             for item in items {
                 previews::keep(previews, item.window.handle, item.keep);

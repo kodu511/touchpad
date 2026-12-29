@@ -137,8 +137,9 @@ impl Actions {
         }
         if config.live_switcher {
             let previews = &self.previews;
-            self.live_switcher
-                .get_or_insert_with(|| live_switcher::Switcher::start(previews.clone()));
+            self.live_switcher.get_or_insert_with(|| {
+                live_switcher::Switcher::start(display::test_point(), previews.clone())
+            });
         } else {
             self.switcher.prepare();
         }
@@ -205,7 +206,9 @@ impl Actions {
                 self.bar.begin(edge, None);
                 let previews = &self.previews;
                 self.live_switcher
-                    .get_or_insert_with(|| live_switcher::Switcher::start(previews.clone()))
+                    .get_or_insert_with(|| {
+                        live_switcher::Switcher::start(display::test_point(), previews.clone())
+                    })
                     .open();
                 Kind::LiveWindows {
                     finger: 0.0,

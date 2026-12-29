@@ -4,7 +4,7 @@ use std::mem::size_of;
 
 use ::windows::{
     Win32::{
-        Foundation::{HMODULE, HWND, LPARAM, LRESULT, RECT, WPARAM},
+        Foundation::{COLORREF, HMODULE, HWND, LPARAM, LRESULT, RECT, WPARAM},
         Graphics::{
             Direct3D::{
                 D3D_DRIVER_TYPE, D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP,
@@ -29,12 +29,11 @@ use ::windows::{
         },
         System::LibraryLoader::GetModuleHandleW,
         UI::WindowsAndMessaging::{
-            CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, HTCLIENT,
-            HWND_TOPMOST, MA_NOACTIVATE, MSG, PM_REMOVE, PeekMessageW, RegisterClassExW,
-            SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetCursor, SetWindowPos,
-            ShowWindow, WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_MOUSEACTIVATE, WM_NCHITTEST,
-            WM_RBUTTONDOWN, WM_SETCURSOR, WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
-            WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+            CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, HWND_TOPMOST,
+            LWA_ALPHA, MSG, PM_REMOVE, PeekMessageW, RegisterClassExW, SW_SHOWNOACTIVATE,
+            SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetLayeredWindowAttributes, SetWindowPos,
+            ShowWindow, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
+            WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
         },
     },
     core::{Interface, PCSTR, Result, s, w},
@@ -608,7 +607,7 @@ pub struct Target {
     window: HWND,
     chain: IDXGISwapChain1,
     view: ID3D11RenderTargetView,
-    fader: Option<Fader>,
+    fader: Fader,
     pub size: [f32; 2],
     shown: bool,
 }
@@ -619,17 +618,7 @@ unsafe extern "system" fn respond(
     wide: WPARAM,
     long: LPARAM,
 ) -> LRESULT {
-    match message {
-        // Clicks land here instead of on the hidden windows below.
-        WM_NCHITTEST => LRESULT(HTCLIENT as isize),
-        WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
-        // The pointer would only be in the way.
-        WM_SETCURSOR => {
-            unsafe { SetCursor(None) };
-            LRESULT(1)
-        }
-        _ => unsafe { DefWindowProcW(window, message, wide, long) },
-    }
+    unsafe { DefWindowProcW(window, message, wide, long) }
 }
 
 impl Target {
@@ -645,8 +634,14 @@ impl Target {
                 ..Default::default()
             };
             RegisterClassExW(&class); // fails harmlessly the second time
+            // Never takes focus or clicks, and stays out of Alt+Tab.
             let window = CreateWindowExW(
-                WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_NOREDIRECTIONBITMAP,
+                WS_EX_LAYERED
+                    | WS_EX_TRANSPARENT
+                    | WS_EX_TOPMOST
+                    | WS_EX_NOACTIVATE
+                    | WS_EX_TOOLWINDOW
+                    | WS_EX_NOREDIRECTIONBITMAP,
                 class.lpszClassName,
                 w!("touchpad switcher"),
                 WS_POPUP,
@@ -659,9 +654,13 @@ impl Target {
                 Some(program),
                 None,
             )?;
-            Self::fill(painter, window, area).inspect_err(|_| {
-                let _ = DestroyWindow(window);
-            })
+            // A window that passes clicks on is layered, and a layered window
+            // shows only after its opacity is set.
+            SetLayeredWindowAttributes(window, COLORREF(0), 255, LWA_ALPHA)
+                .and_then(|()| Self::fill(painter, window, area))
+                .inspect_err(|_| {
+                    let _ = DestroyWindow(window);
+                })
         }
     }
 
@@ -686,29 +685,22 @@ impl Target {
                 AlphaMode: DXGI_ALPHA_MODE_IGNORE,
                 ..Default::default()
             };
-            let fading = || -> Result<_> {
-                let device: IDCompositionDevice = DCompositionCreateDevice(&dxgi)?;
-                let chain = factory.CreateSwapChainForComposition(&painter.device, &shape, None)?;
-                let target = device.CreateTargetForHwnd(window, true)?;
-                let visual = device.CreateVisual()?;
-                let effect = device.CreateEffectGroup()?;
-                visual.SetContent(&chain)?;
-                visual.SetEffect(&effect)?;
-                target.SetRoot(&visual)?;
-                device.Commit()?;
-                let fader = Fader {
-                    device,
-                    effect,
-                    _target: target,
-                    _visual: visual,
-                };
-                Ok((chain, Some(fader)))
+            // Drawn through DirectComposition, which can fade the whole switcher.
+            let device: IDCompositionDevice = DCompositionCreateDevice(&dxgi)?;
+            let chain = factory.CreateSwapChainForComposition(&painter.device, &shape, None)?;
+            let target = device.CreateTargetForHwnd(window, true)?;
+            let visual = device.CreateVisual()?;
+            let effect = device.CreateEffectGroup()?;
+            visual.SetContent(&chain)?;
+            visual.SetEffect(&effect)?;
+            target.SetRoot(&visual)?;
+            device.Commit()?;
+            let fader = Fader {
+                device,
+                effect,
+                _target: target,
+                _visual: visual,
             };
-            let (chain, fader) = fading().or_else(|_| {
-                let chain =
-                    factory.CreateSwapChainForHwnd(&painter.device, window, &shape, None, None)?;
-                Result::Ok((chain, None))
-            })?;
             let back: ID3D11Texture2D = chain.GetBuffer(0)?;
             // Colors are blended as amounts of light and stored the way screens want them.
             let light = D3D11_RENDER_TARGET_VIEW_DESC {
@@ -731,18 +723,12 @@ impl Target {
         }
     }
 
-    pub fn can_fade(&self) -> bool {
-        self.fader.is_some()
-    }
-
     /// 1 is solid, 0 is gone.
     pub fn fade(&self, solid: f32) {
-        if let Some(fader) = &self.fader {
-            // Worst case, the switcher disappears at once instead of fading.
-            unsafe {
-                let _ = fader.effect.SetOpacity2(solid);
-                let _ = fader.device.Commit();
-            }
+        // Worst case, the switcher disappears at once instead of fading.
+        unsafe {
+            let _ = self.fader.effect.SetOpacity2(solid);
+            let _ = self.fader.device.Commit();
         }
     }
 
@@ -760,14 +746,12 @@ impl Target {
         Ok(())
     }
 
-    /// Answers Windows. Returns true if a mouse button was pressed.
-    pub fn clicked(&self) -> bool {
-        let (mut message, mut clicked) = (MSG::default(), false);
+    /// Answers Windows, which else counts the window as hung.
+    pub fn pump(&self) {
+        let mut message = MSG::default();
         while unsafe { PeekMessageW(&mut message, None, 0, 0, PM_REMOVE) }.as_bool() {
-            clicked |= [WM_LBUTTONDOWN, WM_RBUTTONDOWN, WM_MBUTTONDOWN].contains(&message.message);
             unsafe { DispatchMessageW(&message) };
         }
-        clicked
     }
 }
 
