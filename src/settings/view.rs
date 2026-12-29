@@ -1001,7 +1001,12 @@ impl View {
 
     pub fn hit(&self, x: f32, y: f32) -> Option<Id> {
         let mut controls = self.controls().into_iter();
-        let control = controls.find(|&(_, r)| contains(r, x, y));
+        // A corner without a label has the box around its spot as its place,
+        // which is larger than the spot. Only `corner_at` finds it by that.
+        let control = controls.find(|&(id, r)| {
+            let bare = matches!(id, Id::Spot(spot @ Spot::Corner(_)) if self.label(spot).is_none());
+            !bare && contains(r, x, y)
+        });
         control.map(|(id, _)| id).or_else(|| {
             // A corner spot is small, so it goes before the bars.
             let corner = self.pad.corner_at((x, y)).map(Spot::Corner);
@@ -2136,6 +2141,31 @@ mod tests {
             for corner in CORNERS {
                 let (x, y) = view.pad.spot_center(corner);
                 assert_eq!(view.hit(x, y), Some(Id::Spot(Spot::Corner(corner))));
+            }
+        }
+    }
+
+    #[test]
+    fn a_corner_without_a_label_is_found_only_on_its_spot() {
+        let mut config = Config::default();
+        config.corner_widths = [30; 4];
+        for size in PADS {
+            let view = View::new(config.clone(), size, true);
+            for corner in CORNERS {
+                let spot = Spot::Corner(corner);
+                assert!(view.label(spot).is_none());
+                // The keyboard still reaches it, and outlines this box.
+                let r = view.place(Id::Spot(spot)).unwrap();
+                let mut beside = 0;
+                for (i, j) in (0..=20).flat_map(|i| (0..=20).map(move |j| (i, j))) {
+                    let x = r.x + r.w * i as f32 / 21.0;
+                    let y = r.y + r.h * j as f32 / 21.0;
+                    let drawn = view.pad.corner_at((x, y)) == Some(corner);
+                    let found = view.hit(x, y) == Some(Id::Spot(spot));
+                    assert_eq!(found, drawn, "{size:?} {corner:?} {x} {y}");
+                    beside += u32::from(!drawn);
+                }
+                assert!(beside > 0, "the box has room beside the spot");
             }
         }
     }
