@@ -576,7 +576,7 @@ pub fn try_out() {
 
 #[cfg(feature = "simulate")]
 fn films() -> bool {
-    std::env::var_os("JOYSHIFT_FRAMES").is_some()
+    std::env::var_os("TOUCHPAD_FRAMES").is_some()
 }
 
 /// While frames are saved, moves happen at fixed frames.
@@ -591,7 +591,7 @@ fn script(frame: i32) -> Option<Ask> {
     .filter(|_| films())
 }
 
-/// With JOYSHIFT_FRAMES set, every frame counts as a 60th of a second, however long it took.
+/// With TOUCHPAD_FRAMES set, every frame counts as a 60th of a second, however long it took.
 #[cfg(feature = "simulate")]
 fn next_frame(before: Instant) -> Instant {
     if films() {
@@ -601,10 +601,10 @@ fn next_frame(before: Instant) -> Instant {
     }
 }
 
-/// Saves what is drawn as raw pixels in the folder that JOYSHIFT_FRAMES names.
+/// Saves what is drawn as raw pixels in the folder that TOUCHPAD_FRAMES names.
 #[cfg(feature = "simulate")]
 fn save_frame(target: &Target, painter: &Painter, number: i32) {
-    if let Some(folder) = std::env::var_os("JOYSHIFT_FRAMES") {
+    if let Some(folder) = std::env::var_os("TOUCHPAD_FRAMES") {
         let picture = target.read_back(painter).expect("the frame can be read");
         let name = format!("{number:04}-{}x{}.bgra", picture.width, picture.height);
         std::fs::write(std::path::Path::new(&folder).join(name), picture.pixels)

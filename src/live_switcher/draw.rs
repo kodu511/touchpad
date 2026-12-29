@@ -649,14 +649,14 @@ impl Target {
                 cbSize: size_of::<WNDCLASSEXW>() as u32,
                 lpfnWndProc: Some(respond),
                 hInstance: program,
-                lpszClassName: w!("JoyShiftSwitcher"),
+                lpszClassName: w!("TouchpadLiveSwitcher"),
                 ..Default::default()
             };
             RegisterClassExW(&class); // fails harmlessly the second time
             let window = CreateWindowExW(
                 WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_NOREDIRECTIONBITMAP,
                 class.lpszClassName,
-                w!("JoyShift switcher"),
+                w!("touchpad switcher"),
                 WS_POPUP,
                 area.left,
                 area.top,

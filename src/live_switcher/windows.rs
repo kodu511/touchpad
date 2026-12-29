@@ -506,11 +506,11 @@ pub fn photograph(window: &Window) -> Option<Photo> {
     (!empty).then_some(picture)
 }
 
-/// Wine cannot take pictures of other programs. For looking at the switcher there, JOYSHIFT_PICTURES names
+/// Wine cannot take pictures of other programs. For looking at the switcher there, TOUCHPAD_PICTURES names
 /// a folder with raw pixels, such as "Notepad-1280x800.bgra" for a window with Notepad in its title.
 #[cfg(feature = "simulate")]
 fn stand_in(window: &Window) -> Option<Picture> {
-    let folder = std::env::var_os("JOYSHIFT_PICTURES")?;
+    let folder = std::env::var_os("TOUCHPAD_PICTURES")?;
     std::fs::read_dir(folder).ok()?.flatten().find_map(|file| {
         let name = file.file_name().into_string().ok()?;
         let (title, size) = name.strip_suffix(".bgra")?.rsplit_once('-')?;
