@@ -223,7 +223,6 @@ impl fmt::Display for TapAction {
     }
 }
 
-/// The places that can be tapped, in the order of `TapSettings`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Gesture {
     #[default]
@@ -232,6 +231,7 @@ pub enum Gesture {
     Hold,
 }
 
+/// The places that can be tapped, in the order of `TapSettings`.
 const TAP_KEYS: [&str; 16] = [
     "left",
     "right",
