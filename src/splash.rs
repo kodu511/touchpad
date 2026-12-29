@@ -255,7 +255,6 @@ fn draw(canvas: &mut Canvas, scale: f32, time: f32) {
             font: fonts::BOLD,
             size: NAME_SIZE * scale,
             align: Align::Left,
-            wrap: false,
         };
         let y = NAME_TOP + NAME_RISE * (1.0 - name);
         for (i, letter) in NAME.char_indices() {
@@ -299,19 +298,12 @@ mod tests {
     #[ignore = "writes files"]
     fn preview() {
         fonts::add();
-        std::fs::create_dir_all("target/preview").unwrap();
         for (scale, times) in [(1.0, &[0.2, 0.35, 0.45, 0.6, END][..]), (2.0, &[END][..])] {
             let (w, h) = size(scale);
             for time in times {
                 let mut canvas = Canvas::new(w, h);
                 draw(&mut canvas, scale, *time);
-                let bytes: Vec<u8> = canvas
-                    .pixels()
-                    .iter()
-                    .flat_map(|p| p.to_le_bytes())
-                    .collect();
-                let ms = (time * 1000.0).round();
-                std::fs::write(format!("target/preview/splash-{ms}-{w}x{h}.bgra"), bytes).unwrap();
+                canvas.save_preview(&format!("splash-{}", (time * 1000.0).round()));
             }
         }
     }

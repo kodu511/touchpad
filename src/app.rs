@@ -447,10 +447,9 @@ pub fn settings_in_front(config: &Config, products: &mut Products) -> (Option<us
         .flatten();
     let found = program.and_then(|program| {
         config.find_app(&program.name(), || {
-            let read = || program.product();
             products
                 .entry(program.path.clone())
-                .or_insert_with(read)
+                .or_insert_with(|| program.product())
                 .clone()
         })
     });

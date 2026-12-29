@@ -23,36 +23,20 @@ const HALO_REACH: f32 = 47.0;
 /// How far the glow of a lit dot reaches, in radii.
 const GLOW_REACH: f32 = 4.0;
 
-const BACKDROP: [f32; 3] = [
-    0x06 as f32 / 255.0,
-    0x0B as f32 / 255.0,
-    0x09 as f32 / 255.0,
-];
-const GREEN: [f32; 3] = [
-    0x34 as f32 / 255.0,
-    0xE0 as f32 / 255.0,
-    0x80 as f32 / 255.0,
-];
-const GREY: [f32; 3] = [
-    0x70 as f32 / 255.0,
-    0x78 as f32 / 255.0,
-    0x80 as f32 / 255.0,
-];
-const SURFACE_TOP: [f32; 3] = [
-    0x3D as f32 / 255.0,
-    0x42 as f32 / 255.0,
-    0x48 as f32 / 255.0,
-];
-const SURFACE_BOTTOM: [f32; 3] = [
-    0x2F as f32 / 255.0,
-    0x33 as f32 / 255.0,
-    0x38 as f32 / 255.0,
-];
+const BACKDROP_RGB: u32 = 0x06_0B_09;
+const BACKDROP: [f32; 3] = rgb(BACKDROP_RGB);
+const GREEN: [f32; 3] = rgb(0x34_E0_80);
+const GREY: [f32; 3] = rgb(0x70_78_80);
+const SURFACE_TOP: [f32; 3] = rgb(0x3D_42_48);
+const SURFACE_BOTTOM: [f32; 3] = rgb(0x2F_33_38);
 
-/// Backdrop integer channels for fast interior shading.
-const BACKDROP_R: u32 = 0x06;
-const BACKDROP_G: u32 = 0x0B;
-const BACKDROP_B: u32 = 0x09;
+const fn rgb(color: u32) -> [f32; 3] {
+    [
+        (color >> 16) as f32 / 255.0,
+        (color >> 8 & 0xFF) as f32 / 255.0,
+        (color & 0xFF) as f32 / 255.0,
+    ]
+}
 
 /// Perspective span subdivision length for fast card interiors.
 const SPAN: usize = 16;
@@ -176,23 +160,20 @@ impl Texture {
 }
 
 impl BgrLevel {
+    /// Needs at least two pixels each way.
     fn half(&self) -> Self {
-        let nw = (self.width / 2).max(1);
-        let nh = (self.height / 2).max(1);
+        let (nw, nh) = (self.width / 2, self.height / 2);
         let sw = self.width as usize;
         let mut bytes = Vec::with_capacity(nw as usize * nh as usize * 3 + 1);
         for y in 0..nh as usize {
-            let sy = y * 2;
-            let sy1 = (sy + 1).min(self.height as usize - 1);
-            let row0 = sy * sw;
-            let row1 = sy1 * sw;
+            let row0 = y * 2 * sw;
+            let row1 = row0 + sw;
             for x in 0..nw as usize {
                 let sx = x * 2;
-                let sx1 = (sx + 1).min(sw - 1);
                 let i00 = (row0 + sx) * 3;
-                let i10 = (row0 + sx1) * 3;
+                let i10 = (row0 + sx + 1) * 3;
                 let i01 = (row1 + sx) * 3;
-                let i11 = (row1 + sx1) * 3;
+                let i11 = (row1 + sx + 1) * 3;
                 for c in 0..3 {
                     let sum = u32::from(self.bytes[i00 + c])
                         + u32::from(self.bytes[i10 + c])
@@ -271,12 +252,14 @@ impl BgrLevel {
 }
 
 impl AlphaTexture {
-    fn new(picture: &Picture) -> Self {
-        Self {
+    /// `None` if the size does not fit the number of pixels.
+    fn new(picture: &Picture) -> Option<Self> {
+        let count = picture.width as usize * picture.height as usize;
+        (count > 0 && count == picture.pixels.len()).then(|| Self {
             width: picture.width,
             height: picture.height,
             pixels: picture.pixels.clone(),
-        }
+        })
     }
 
     /// Bilinear sample returning premultiplied `[r, g, b, a]` in `0.0..=1.0`.
@@ -329,16 +312,8 @@ impl Renderer {
         })
     }
 
-    /// Changes the size of the overlay, for another monitor.
-    pub fn resize(&mut self, size: (u32, u32)) -> Result<()> {
-        self.last = None;
-        self.screen.resize(size)
-    }
-
-    /// Forgets all windows and makes room for `count` new ones.
-    pub fn clear(&mut self, count: usize) {
-        self.windows.clear();
-        self.windows.shrink_to_fit();
+    /// Makes room for `count` windows, which have no pictures yet.
+    pub fn make_room(&mut self, count: usize) {
         self.windows.resize_with(count, Textures::default);
     }
 
@@ -359,26 +334,20 @@ impl Renderer {
         }
     }
 
-    pub fn set_icon(&mut self, index: usize, icon: &Picture) -> Result<()> {
-        let count = icon.width as usize * icon.height as usize;
+    pub fn set_icon(&mut self, index: usize, icon: &Picture) {
         if let Some(window) = self.windows.get_mut(index)
-            && count > 0
-            && count == icon.pixels.len()
+            && let Some(icon) = AlphaTexture::new(icon)
         {
-            window.icon = Some(AlphaTexture::new(icon));
+            window.icon = Some(icon);
         }
-        Ok(())
     }
 
-    pub fn set_title(&mut self, index: usize, title: &Picture) -> Result<()> {
-        let count = title.width as usize * title.height as usize;
+    pub fn set_title(&mut self, index: usize, title: &Picture) {
         if let Some(window) = self.windows.get_mut(index)
-            && count > 0
-            && count == title.pixels.len()
+            && let Some(title) = AlphaTexture::new(title)
         {
-            window.title = Some(AlphaTexture::new(title));
+            window.title = Some(title);
         }
-        Ok(())
     }
 
     /// Waits for the next display refresh. Call before `Scene::step` so the frame
@@ -629,7 +598,7 @@ fn prepare_card(
     ];
     let inv = invert_3x3(m)?;
 
-    // Project the 4 outer quad corners in counter-clockwise order.
+    // Project the 4 outer quad corners in order.
     let mut projected = [(0.0f32, 0.0f32); 4];
     let mut all_in_front = true;
     let mut min_x = f32::INFINITY;
@@ -689,7 +658,7 @@ fn prepare_card(
     ]
     .map(|(w, h)| (w.max(0.0), h.max(0.0)));
 
-    // Choose mip level matching `MipLODBias = -0.4` from `deck.hlsl`.
+    // The -0.4 below picks a slightly larger level, which keeps pictures sharper.
     let lod = if let Some(pic) = window.and_then(|w| w.picture.as_ref()) {
         let l0 = &pic.levels[0];
         let tex_per_px_u = (l0.width as f32 / cw) / across_s.max(1e-6);
@@ -1012,31 +981,6 @@ fn render_dot(row: &mut [u32], part: Range<usize>, y: usize, dot: &PreparedDot) 
 
     if unlit {
         let op = dot.opacity;
-        {
-            let dy = (y as f32 + 0.5) - dot.cy;
-            let dy2 = dy * dy;
-            for (x, dst) in part.clone().zip(&mut row[part]) {
-                let dx = (x as f32 + 0.5) - dot.cx;
-                let d2 = dx * dx + dy2;
-                if d2 > max_d2 {
-                    continue;
-                }
-                let inside = (r - d2.sqrt() + 0.5).clamp(0.0, 1.0);
-                let a = inside * op;
-                if a <= 0.0 {
-                    continue;
-                }
-                let src = [GREY[0] * a, GREY[1] * a, GREY[2] * a, a];
-                *dst = blend_over(src, *dst);
-            }
-        }
-        return;
-    }
-
-    let inv_glow = 1.0 / (r * GLOW_REACH);
-    let lit = dot.lit;
-    let op = dot.opacity;
-    {
         let dy = (y as f32 + 0.5) - dot.cy;
         let dy2 = dy * dy;
         for (x, dst) in part.clone().zip(&mut row[part]) {
@@ -1045,42 +989,63 @@ fn render_dot(row: &mut [u32], part: Range<usize>, y: usize, dot: &PreparedDot) 
             if d2 > max_d2 {
                 continue;
             }
-            let dist = d2.sqrt();
-            let inside = (r - dist + 0.5).clamp(0.0, 1.0);
-            let color = if inside > 0.0 {
-                let ax = dx * inv_r;
-                let ay = dy * inv_r;
-                let az = (1.0 - (ax * ax + ay * ay)).max(0.0).sqrt();
-                let light = (ax * -0.44 + ay * -0.56 + az * 0.70).clamp(0.0, 1.0);
-                let l2 = light * light;
-                let l4 = l2 * l2;
-                let l10 = l4 * l4 * l2;
-                let spec = 0.65 * l10;
-                let g_mul = 0.50 + 0.55 * light;
-                let gr = (GREEN[0] * g_mul + (0.88 - GREEN[0] * g_mul) * spec).clamp(0.0, 1.0);
-                let gg = (GREEN[1] * g_mul + (1.00 - GREEN[1] * g_mul) * spec).clamp(0.0, 1.0);
-                let gb = (GREEN[2] * g_mul + (0.94 - GREEN[2] * g_mul) * spec).clamp(0.0, 1.0);
-                let cr = GREY[0] + (gr - GREY[0]) * lit;
-                let cg = GREY[1] + (gg - GREY[1]) * lit;
-                let cb = GREY[2] + (gb - GREY[2]) * lit;
-                [cr * inside, cg * inside, cb * inside, inside]
-            } else {
-                [0.0; 4]
-            };
-
-            let fade = (1.0 - dist * inv_glow).clamp(0.0, 1.0);
-            let glow = 0.42 * lit * fade * fade * fade;
-            let below = [GREEN[0] * glow, GREEN[1] * glow, GREEN[2] * glow, glow];
-            let inv_a = 1.0 - color[3];
-            let out = [
-                (color[0] + below[0] * inv_a) * op,
-                (color[1] + below[1] * inv_a) * op,
-                (color[2] + below[2] * inv_a) * op,
-                (color[3] + below[3] * inv_a) * op,
-            ];
-            if out[3] > 0.0 {
-                *dst = blend_over(out, *dst);
+            let inside = (r - d2.sqrt() + 0.5).clamp(0.0, 1.0);
+            let a = inside * op;
+            if a <= 0.0 {
+                continue;
             }
+            let src = [GREY[0] * a, GREY[1] * a, GREY[2] * a, a];
+            *dst = blend_over(src, *dst);
+        }
+        return;
+    }
+
+    let inv_glow = 1.0 / (r * GLOW_REACH);
+    let lit = dot.lit;
+    let op = dot.opacity;
+    let dy = (y as f32 + 0.5) - dot.cy;
+    let dy2 = dy * dy;
+    for (x, dst) in part.clone().zip(&mut row[part]) {
+        let dx = (x as f32 + 0.5) - dot.cx;
+        let d2 = dx * dx + dy2;
+        if d2 > max_d2 {
+            continue;
+        }
+        let dist = d2.sqrt();
+        let inside = (r - dist + 0.5).clamp(0.0, 1.0);
+        let color = if inside > 0.0 {
+            let ax = dx * inv_r;
+            let ay = dy * inv_r;
+            let az = (1.0 - (ax * ax + ay * ay)).max(0.0).sqrt();
+            let light = (ax * -0.44 + ay * -0.56 + az * 0.70).clamp(0.0, 1.0);
+            let l2 = light * light;
+            let l4 = l2 * l2;
+            let l10 = l4 * l4 * l2;
+            let spec = 0.65 * l10;
+            let g_mul = 0.50 + 0.55 * light;
+            let gr = (GREEN[0] * g_mul + (0.88 - GREEN[0] * g_mul) * spec).clamp(0.0, 1.0);
+            let gg = (GREEN[1] * g_mul + (1.00 - GREEN[1] * g_mul) * spec).clamp(0.0, 1.0);
+            let gb = (GREEN[2] * g_mul + (0.94 - GREEN[2] * g_mul) * spec).clamp(0.0, 1.0);
+            let cr = GREY[0] + (gr - GREY[0]) * lit;
+            let cg = GREY[1] + (gg - GREY[1]) * lit;
+            let cb = GREY[2] + (gb - GREY[2]) * lit;
+            [cr * inside, cg * inside, cb * inside, inside]
+        } else {
+            [0.0; 4]
+        };
+
+        let fade = (1.0 - dist * inv_glow).clamp(0.0, 1.0);
+        let glow = 0.42 * lit * fade * fade * fade;
+        let below = [GREEN[0] * glow, GREEN[1] * glow, GREEN[2] * glow, glow];
+        let inv_a = 1.0 - color[3];
+        let out = [
+            (color[0] + below[0] * inv_a) * op,
+            (color[1] + below[1] * inv_a) * op,
+            (color[2] + below[2] * inv_a) * op,
+            (color[3] + below[3] * inv_a) * op,
+        ];
+        if out[3] > 0.0 {
+            *dst = blend_over(out, *dst);
         }
     }
 }
@@ -1361,8 +1326,8 @@ fn render_picture(
     };
     let shade = (card.shade.clamp(0.0, 1.0) * 256.0 + 0.5) as u32;
     let keep = 256 - shade;
-    let shade_rb = (BACKDROP_R << 16 | BACKDROP_B) * shade + 0x0080_0080;
-    let shade_g = (BACKDROP_G << 8) * shade + 0x0000_8000;
+    let shade_rb = (BACKDROP_RGB & RB) * shade + 0x0080_0080;
+    let shade_g = (BACKDROP_RGB & G) * shade + 0x0000_8000;
     const RB: u32 = 0x00FF_00FF;
     const G: u32 = 0x0000_FF00;
     // Mixes the channels in `mask`. Half a step makes the result round.
@@ -1698,15 +1663,13 @@ fn card_pixel(
 #[inline(always)]
 fn render_title(row: &mut [u32], y: usize, title: &PreparedTitle, tex: &AlphaTexture) {
     let op = title.opacity;
-    {
-        let v = (y as f32 + 0.5 - title.cy) * title.inv_h + 0.5;
-        for (x, dst) in row.iter_mut().enumerate().take(title.x1).skip(title.x0) {
-            let u = (x as f32 + 0.5 - title.cx) * title.inv_w + 0.5;
-            let c = tex.sample_rgba(u, v);
-            let out = [c[0] * op, c[1] * op, c[2] * op, c[3] * op];
-            if out[3] > 0.0 {
-                *dst = blend_over(out, *dst);
-            }
+    let v = (y as f32 + 0.5 - title.cy) * title.inv_h + 0.5;
+    for (x, dst) in row.iter_mut().enumerate().take(title.x1).skip(title.x0) {
+        let u = (x as f32 + 0.5 - title.cx) * title.inv_w + 0.5;
+        let c = tex.sample_rgba(u, v);
+        let out = [c[0] * op, c[1] * op, c[2] * op, c[3] * op];
+        if out[3] > 0.0 {
+            *dst = blend_over(out, *dst);
         }
     }
 }

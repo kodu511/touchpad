@@ -22,7 +22,6 @@ pub fn draw(name: &str, icon: Option<&Picture>, screen: u32, scale: f32) -> Pict
         font: BOLD,
         size: TEXT * scale,
         align: Align::Left,
-        wrap: false,
     };
     let left = MARGIN * scale + icon.map_or(0.0, |_| (ICON + GAP) * scale);
     let most = (screen as f32 / 2.0 - left).max(1.0);

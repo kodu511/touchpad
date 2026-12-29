@@ -283,13 +283,9 @@ impl View {
         }
     }
 
-    /// Call this after a change of the size or the theme.
+    /// Call this after a change of the size or the theme, and to free the memory
+    /// while the window is in the background.
     pub fn restyled(&mut self) {
-        self.cache = None;
-    }
-
-    /// Releases cached canvases when the window is idle in the background.
-    pub fn trim(&mut self) {
         self.cache = None;
     }
 
@@ -483,6 +479,11 @@ impl View {
     /// Looks up the names of the programs again. Programs that stay keep their icons.
     fn refresh(&mut self) {
         let measure = Canvas::new(1, 1);
+        let name_style = Style {
+            font: BOLD,
+            size: 11.5,
+            align: Align::Left,
+        };
         let mut old = std::mem::take(&mut self.entries);
         for app in &self.config.apps {
             let name = display_name(app);
@@ -491,7 +492,7 @@ impl View {
             let entry = match old.iter().position(same) {
                 Some(i) => old.swap_remove(i),
                 None => {
-                    let name_width = measure.text_width(&name, name_style(1.0));
+                    let name_width = measure.text_width(&name, name_style);
                     Entry {
                         program: app.program.clone(),
                         product: app.product.clone(),
@@ -1434,15 +1435,6 @@ pub fn display_name(app: &App) -> String {
     })
 }
 
-fn name_style(scale: f32) -> Style {
-    Style {
-        font: BOLD,
-        size: 11.5 * scale,
-        align: Align::Left,
-        wrap: false,
-    }
-}
-
 /// An icon for a menu: the icon smaller, or the first letter of the name on grey.
 pub fn small_icon(icon: Option<&Canvas>, name: &str, size: i32) -> Canvas {
     let mut canvas = Canvas::new(size, size);
@@ -1462,7 +1454,6 @@ pub fn small_icon(icon: Option<&Canvas>, name: &str, size: i32) -> Canvas {
         font: BOLD,
         size: size as f32 * 0.7,
         align: Align::Center,
-        wrap: false,
     };
     canvas.text(&letter, style, whole, 0xFF_FF_FF_FF);
     canvas
@@ -1625,7 +1616,6 @@ impl Painter {
             font,
             size: size * self.scale,
             align,
-            wrap: false,
         };
         self.canvas.text(text, style, self.scaled(r), color);
     }
@@ -1686,7 +1676,6 @@ impl Painter {
             font: BOLD,
             size: 12.0 * self.scale,
             align: Align::Left,
-            wrap: false,
         };
         // One pixel more, so that rounding does not shorten the text.
         let wide = self.canvas.text_width(text, style) / self.scale + 1.0;
@@ -1892,26 +1881,9 @@ mod tests {
     }
 
     #[test]
-    fn a_tap_says_what_it_does() {
-        for (action, name, hint) in [
-            (TapAction::Mute, "Mute", "Tap to mute"),
-            (TapAction::PlayPause, "Play", "Tap to pause"),
-            (TapAction::Next, "Next", "Tap for next track"),
-            (TapAction::Previous, "Previous", "Tap for previous"),
-            (pressing("Ctrl+W"), "Shortcut", "Tap for Ctrl+W"),
-            (TapAction::Off, "Off", "Tap still clicks"),
-        ] {
-            assert_eq!(tile_name(tile_of(&action)), name);
-            assert_eq!(tap_hint(&action), hint);
-        }
-    }
-
-    #[test]
     fn windows_action_says_what_it_does() {
         let mut settings = Config::default().top;
         settings.action = Action::Windows;
-        assert_eq!(action_name(Action::Windows), "Windows");
-        assert_eq!(result(Edge::Top, Action::Windows), "Next window");
         assert_eq!(hint(Edge::Top, &settings), "Right for next window");
         assert_eq!(hint(Edge::Left, &settings), "Up for next window");
         settings.reversed = true;
@@ -2005,9 +1977,6 @@ mod tests {
         let chosen =
             controls.filter(|&id| same_group(id, Id::Direction(false)) && view.is_chosen(id));
         assert_eq!(chosen.count(), 1);
-        let mut view = view;
-        view.open_page(Page::Tap);
-        assert!(view.is_chosen(Id::Tap(Tile::Off)));
     }
 
     #[test]
@@ -2024,6 +1993,7 @@ mod tests {
                     view.select(app);
                     view.select_spot(spot);
                     view.choose_tap(tile);
+                    assert!(view.is_chosen(Id::Tap(tile)));
                     assert_eq!(view.config.round_trip(), Ok(view.config.clone()));
                 }
             }
@@ -2683,13 +2653,8 @@ mod tests {
     #[test]
     #[ignore = "writes files"]
     fn preview() {
-        std::fs::create_dir_all("target/preview").unwrap();
         for (name, mut view, scale) in examples() {
-            let canvas = view.draw(scale);
-            let pixels = canvas.pixels().iter();
-            let bytes: Vec<u8> = pixels.flat_map(|p| p.to_le_bytes()).collect();
-            let file = format!("{name}-{}x{}.bgra", canvas.width, canvas.height);
-            std::fs::write(format!("target/preview/{file}"), bytes).unwrap();
+            view.draw(scale).save_preview(name);
         }
     }
 

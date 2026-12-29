@@ -348,7 +348,6 @@ fn draw(edge: Edge, source: Source, value: usize, scale: f32) -> Canvas {
         font,
         size: size * scale,
         align: Align::Center,
-        wrap: false,
     };
     // An hour or more in digits is wider than a percentage.
     let size = if video && vertical { 11.0 } else { 13.0 };
@@ -375,7 +374,6 @@ fn draw_no_track(forward: bool, scale: f32) -> Canvas {
         font,
         size: size * scale,
         align: Align::Center,
-        wrap: false,
     };
     let size = |length: f32| (length * scale).round() as i32;
     let mut canvas = Canvas::new(size(LONG_MESSAGE), size(SHORT));
@@ -425,7 +423,6 @@ mod tests {
     #[test]
     #[ignore = "writes files"]
     fn preview() {
-        std::fs::create_dir_all("target/preview").unwrap();
         let mut pictures = vec![
             ("no-next", draw_no_track(true, 1.0)),
             ("no-previous", draw_no_track(false, 2.0)),
@@ -449,13 +446,7 @@ mod tests {
             pictures.push((name, draw(edge, source, value, scale)));
         }
         for (name, canvas) in pictures {
-            let bytes: Vec<u8> = canvas
-                .pixels()
-                .iter()
-                .flat_map(|p| p.to_le_bytes())
-                .collect();
-            let size = format!("{name}-{}x{}.bgra", canvas.width, canvas.height);
-            std::fs::write(format!("target/preview/{size}"), bytes).unwrap();
+            canvas.save_preview(name);
         }
     }
 }

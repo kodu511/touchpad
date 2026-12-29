@@ -34,7 +34,7 @@ fn set_picture(renderer: &mut Renderer, index: usize, picture: &Picture) {
 /// A renderer with one window, which has a red picture.
 fn red() -> Renderer {
     let mut renderer = Renderer::new(None, SIZE).unwrap();
-    renderer.clear(1);
+    renderer.make_room(1);
     set_picture(&mut renderer, 0, &flat(80, 60, RED));
     renderer
 }
@@ -94,7 +94,7 @@ fn assert_close(color: u32, expected: u32, tolerance: i32) {
 fn a_card_at_its_window_is_an_exact_copy() {
     let mut renderer = Renderer::new(None, SIZE).unwrap();
     let picture = noise(80, 60);
-    renderer.clear(1);
+    renderer.make_room(1);
     set_picture(&mut renderer, 0, &picture);
     let result = draw(&mut renderer, &card(|_| ()));
     for y in 0..SIZE.1 {
@@ -132,8 +132,8 @@ fn corners_opacity_and_shade_change_a_card() {
 #[test]
 fn a_card_without_a_picture_shows_the_icon_on_the_surface() {
     let mut renderer = Renderer::new(None, SIZE).unwrap();
-    renderer.clear(2);
-    renderer.set_icon(0, &flat(16, 16, 0xFF_00_00_FF)).unwrap();
+    renderer.make_room(2);
+    renderer.set_icon(0, &flat(16, 16, 0xFF_00_00_FF));
     let result = draw(&mut renderer, &card(|_| ()));
     assert_close(result.at(100, 60), 0xFF_00_00_FF, 1);
     assert_close(result.at(100, 31), 0xFF_3D_42_48, 2);
@@ -173,10 +173,10 @@ fn the_shadow_and_the_glow_lie_around_the_card() {
 #[test]
 fn no_channel_is_larger_than_the_alpha() {
     let mut renderer = Renderer::new(None, (640, 400)).unwrap();
-    renderer.clear(5);
+    renderer.make_room(5);
     set_picture(&mut renderer, 0, &noise(320, 200));
-    renderer.set_icon(1, &noise(48, 48)).unwrap();
-    renderer.set_title(0, &noise(100, 20)).unwrap();
+    renderer.set_icon(1, &noise(48, 48));
+    renderer.set_title(0, &noise(100, 20));
     let window = Card {
         place: None,
         aspect: 1.6,
@@ -185,9 +185,10 @@ fn no_channel_is_larger_than_the_alpha() {
     scene.picture_arrived(0);
     // In the middle of a slide, with turned cards and a ripple.
     for _ in 0..40 {
-        scene.drag(0.015);
+        scene.drag(0.02);
         scene.step(0.01);
     }
+    assert_eq!(scene.chosen(), 1);
     let picture = draw(&mut renderer, &scene.frame());
     for &pixel in &picture.pixels {
         let [alpha, colors @ ..] = channels(pixel);
@@ -198,8 +199,8 @@ fn no_channel_is_larger_than_the_alpha() {
 #[test]
 fn dots_and_titles_are_drawn_at_their_place() {
     let mut renderer = Renderer::new(None, SIZE).unwrap();
-    renderer.clear(1);
-    renderer.set_title(0, &flat(20, 10, RED)).unwrap();
+    renderer.make_room(1);
+    renderer.set_title(0, &flat(20, 10, RED));
     let dot = |x, lit| DotView {
         x,
         y: 20.5,
@@ -213,11 +214,8 @@ fn dots_and_titles_are_drawn_at_their_place() {
         y: 100.0,
         opacity: 0.5,
     };
-    // More dots than the first buffer has room for.
-    let mut dots = vec![dot(-50.0, 0.0); 2500];
-    dots.extend([dot(20.5, 0.0), dot(60.5, 1.0)]);
     let whole = Frame {
-        dots,
+        dots: vec![dot(20.5, 0.0), dot(60.5, 1.0)],
         titles: vec![title, TitleView { index: 7, ..title }],
         ..Default::default()
     };
@@ -243,29 +241,20 @@ fn bad_input_is_ignored() {
     };
     for bad in [&flat(0, 0, 0), &flat(0, 9, 0), &flat(9, 0, 0), &short] {
         set_picture(&mut renderer, 0, bad);
-        renderer.set_icon(0, bad).unwrap();
-        renderer.set_title(0, bad).unwrap();
+        renderer.set_icon(0, bad);
+        renderer.set_title(0, bad);
     }
     set_picture(&mut renderer, 1, &good);
-    renderer.set_icon(usize::MAX, &good).unwrap();
-    renderer.set_title(9, &good).unwrap();
+    renderer.set_icon(usize::MAX, &good);
+    renderer.set_title(9, &good);
     let result = draw(&mut renderer, &card(|_| ()));
     assert_close(result.at(100, 60), RED, 1);
 }
 
 #[test]
-fn a_new_size_and_cleared_windows_work() {
+fn nothing_of_the_last_frame_stays() {
     let mut renderer = red();
-    renderer.resize((150, 100)).unwrap();
-    let result = draw(&mut renderer, &card(|_| ()));
-    assert_eq!((result.width, result.height), (150, 100));
-    assert_close(result.at(100, 60), RED, 1);
-
-    renderer.clear(1);
-    let result = draw(&mut renderer, &card(|_| ()));
-    assert_close(result.at(100, 60), 0xFF_36_3B_40, 2);
-
-    // Nothing of the last frame stays.
+    draw(&mut renderer, &card(|_| ()));
     let empty = draw(&mut renderer, &Frame::default());
     assert!(empty.pixels.iter().all(|&p| p == 0));
 }
@@ -291,7 +280,7 @@ fn frame_time() {
         .collect();
     let mut scene = Scene::new((w as f32, h as f32), 1.5, cards, false, true);
     let mut renderer = Renderer::new(None, (w, h)).unwrap();
-    renderer.clear(10);
+    renderer.make_room(10);
     for i in 0..10 {
         set_picture(&mut renderer, i, &noise(1100, 688));
         scene.picture_arrived(i);

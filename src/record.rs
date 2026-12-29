@@ -665,7 +665,6 @@ impl State {
                 font: w!("Segoe UI"),
                 size: size * scale,
                 align: Align::Center,
-                wrap: false,
             };
             let rect = Rect {
                 y: middle * h - size * scale,
@@ -719,8 +718,8 @@ mod tests {
     use std::thread;
 
     use windows::Win32::UI::Input::KeyboardAndMouse::{
-        INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, MOUSEEVENTF_LEFTDOWN,
-        MOUSEEVENTF_LEFTUP, MOUSEINPUT, SendInput,
+        INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEINPUT,
+        SendInput,
     };
 
     use super::*;
@@ -743,7 +742,7 @@ mod tests {
             thread::sleep(Duration::from_millis(1000));
             click();
             thread::sleep(Duration::from_millis(300));
-            press_escape();
+            crate::keys::press(&[VK_ESCAPE]);
         });
         run(Some(path.display().to_string()), None).unwrap();
         sender.join().unwrap();
@@ -775,7 +774,6 @@ mod tests {
     #[test]
     #[ignore = "writes files"]
     fn preview() {
-        std::fs::create_dir_all("target/preview").unwrap();
         let now = Instant::now();
         let mut state = State {
             pads: Vec::new(),
@@ -794,13 +792,7 @@ mod tests {
         for step in [2, 13, 19, STEPS.len()] {
             state.step = step;
             let canvas = state.picture((1280, 800), 1.0);
-            let bytes: Vec<u8> = canvas
-                .pixels()
-                .iter()
-                .flat_map(|p| p.to_le_bytes())
-                .collect();
-            let name = format!("target/preview/record-{step}-1280x800.bgra");
-            std::fs::write(name, bytes).unwrap();
+            canvas.save_preview(&format!("record-{step}"));
         }
     }
 
@@ -816,28 +808,6 @@ mod tests {
                 },
             });
         }
-    }
-
-    fn press_escape() {
-        send(INPUT {
-            r#type: INPUT_KEYBOARD,
-            Anonymous: INPUT_0 {
-                ki: KEYBDINPUT {
-                    wVk: VK_ESCAPE,
-                    ..Default::default()
-                },
-            },
-        });
-        send(INPUT {
-            r#type: INPUT_KEYBOARD,
-            Anonymous: INPUT_0 {
-                ki: KEYBDINPUT {
-                    wVk: VK_ESCAPE,
-                    dwFlags: windows::Win32::UI::Input::KeyboardAndMouse::KEYEVENTF_KEYUP,
-                    ..Default::default()
-                },
-            },
-        });
     }
 
     fn send(input: INPUT) {

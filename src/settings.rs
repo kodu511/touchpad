@@ -232,7 +232,7 @@ extern "system" fn on_message(
             if !moving {
                 let _ = unsafe { KillTimer(Some(window), FRAME_TIMER) };
             }
-            render_frame(window, moving);
+            render(window);
             LRESULT(0)
         }
         WM_MOUSEMOVE => {
@@ -290,7 +290,7 @@ extern "system" fn on_message(
         WM_SYSCHAR if wparam.0 != usize::from(VK_SPACE.0) => LRESULT(0),
         WM_ACTIVATE => {
             if (wparam.0 & 0xFFFF) == 0 {
-                with_state(|s| s.view.trim());
+                with_state(|s| s.view.restyled());
                 default()
             } else {
                 // The file may have been edited in the meantime.
@@ -349,12 +349,8 @@ fn update(window: HWND, changed: Option<bool>) -> LRESULT {
 
 /// Draws the window. Windows keeps the picture, so this runs only on changes.
 fn render(window: HWND) {
-    render_frame(window, false);
-}
-
-fn render_frame(window: HWND, animating: bool) {
     let canvas = with_state(|s| {
-        if animating || s.last_frame.is_some() {
+        if s.last_frame.is_some() {
             s.view.draw_animating(s.scale)
         } else {
             s.view.draw(s.scale)

@@ -812,15 +812,7 @@ mod tests {
             let mut run = Run::new();
             run.tap(0, LEFT);
             run.finger(120, place);
-            let down = fingers(&[(1, place.0, place.1)]);
-            run.report(
-                120 + ms,
-                Touches {
-                    pressed: true,
-                    ..down
-                },
-                false,
-            );
+            run.report(120 + ms, pressing(&[(1, place.0, place.1)]), false);
             assert!(!run.press(120 + ms), "{ms}");
             assert!(!run.release());
         }

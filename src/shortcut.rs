@@ -21,7 +21,7 @@ impl TryFrom<String> for Shortcut {
         let mut keys = parts
             .into_iter()
             .map(|name| {
-                modifier(name).ok_or_else(|| {
+                find_key(&MODIFIERS, name).ok_or_else(|| {
                     format!("\"{name}\" in \"{text}\" is not Ctrl, Shift, Alt or Win")
                 })
             })
@@ -47,7 +47,11 @@ impl fmt::Display for Shortcut {
         let names: Vec<_> = self
             .keys
             .iter()
-            .filter_map(|&key| modifier_name(key).map(str::to_string).or(key_name(key)))
+            .filter_map(|&key| {
+                find_name(&MODIFIERS, key)
+                    .map(str::to_string)
+                    .or(key_name(key))
+            })
             .collect();
         f.write_str(&names.join("+"))
     }
@@ -92,14 +96,6 @@ fn find_name(table: &[(&'static str, VIRTUAL_KEY)], key: VIRTUAL_KEY) -> Option<
         .iter()
         .find(|&&(_, k)| k == key)
         .map(|&(name, _)| name)
-}
-
-fn modifier(name: &str) -> Option<VIRTUAL_KEY> {
-    find_key(&MODIFIERS, name)
-}
-
-fn modifier_name(key: VIRTUAL_KEY) -> Option<&'static str> {
-    find_name(&MODIFIERS, key)
 }
 
 fn named_key(name: &str) -> Option<VIRTUAL_KEY> {
