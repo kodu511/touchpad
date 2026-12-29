@@ -61,7 +61,6 @@ A slide along the full edge covers the whole video, so a long video moves fast. 
 
 Choose Windows for an edge in settings to switch between open windows.
 
-
 - Slide along the edge to move through the deck of open windows, in the order of Alt+Tab.
 - Lift the finger to bring the chosen window to the front.
 - A second finger or a held mouse button cancels, and so does pausing the app. The window in front then stays there.
