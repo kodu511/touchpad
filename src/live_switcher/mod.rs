@@ -6,6 +6,7 @@ pub(crate) mod live;
 mod motion;
 
 use std::{
+    collections::VecDeque,
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -17,6 +18,7 @@ use std::{
 
 use windows::Win32::{
     Foundation::{HWND, POINT, RECT},
+    Graphics::Dwm::DwmFlush,
     Graphics::Gdi::{
         BitBlt, CAPTUREBLT, GetDC, HMONITOR, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY,
         MonitorFromPoint, MonitorFromRect, MonitorFromWindow, ReleaseDC, SRCCOPY,
@@ -44,6 +46,28 @@ enum Ask {
     Step(i32),
     Pick,
     Cancel,
+}
+
+/// What the open switcher does with a message.
+#[derive(Debug, PartialEq)]
+enum Turn {
+    Step(i32),
+    Pick,
+    Cancel,
+    /// End now and open again.
+    Restart,
+    Ignore,
+}
+
+fn turn(closing: bool, ask: &Ask) -> Turn {
+    match ask {
+        // A new gesture does not wait for the closing movement.
+        Ask::Open => Turn::Restart,
+        _ if closing => Turn::Ignore,
+        Ask::Step(direction) => Turn::Step(*direction),
+        Ask::Pick => Turn::Pick,
+        Ask::Cancel => Turn::Cancel,
+    }
 }
 
 /// Sends ordered gesture events to the rendering thread.
@@ -90,8 +114,9 @@ fn run_switcher(asks: &Receiver<Ask>, point: Option<(i32, i32)>, previews: &Shar
     let mut painter = Painter::new(likely_screen(point))
         .inspect_err(|e| eprintln!("switcher: {e}"))
         .ok();
-    let mut pending = Vec::new();
-    while !pending.is_empty() || wait_for_open(asks, previews) {
+    let mut pending = VecDeque::new();
+    // A gesture that cut the last closing short is already waiting.
+    while pending.pop_front().is_some() || wait_for_open(asks, previews) {
         if let Err(e) = show(&mut painter, asks, &mut pending, point, previews) {
             eprintln!("switcher: {e}");
             previews::lock(previews).clear();
@@ -305,11 +330,10 @@ struct Closing {
 fn show(
     painter: &mut Option<Painter>,
     asks: &Receiver<Ask>,
-    pending: &mut Vec<Ask>,
+    pending: &mut VecDeque<Ask>,
     point: Option<(i32, i32)>,
     previews: &Shared,
 ) -> Result<(), String> {
-    let queued = std::mem::take(pending);
     let text = |e: ::windows::core::Error| e.to_string();
     let pressed = Instant::now();
     let (windows, from_front, monitor) = switcher::survey(point).map_err(text)?;
@@ -388,24 +412,20 @@ fn show(
     let mut closing: Option<Closing> = None;
     let mut previous = [None; motion::VISIBLE_SLOTS];
     let (mut frames, mut slow) = (0, 0);
-    let mut queued = queued.into_iter();
+    let mut restart = false;
     loop {
-        let asks_now = queued.by_ref().chain(asks.try_iter());
-        for ask in asks_now {
+        while let Some(ask) = pending.pop_front().or_else(|| asks.try_recv().ok()) {
             last_used = now;
-            match ask {
-                _ if closing.is_some() => {
-                    // Reopen only if the next gesture is still held at teardown.
-                    match ask {
-                        Ask::Open => pending.push(ask),
-                        Ask::Step(_) if !pending.is_empty() => pending.push(ask),
-                        Ask::Pick | Ask::Cancel => pending.clear(),
-                        _ => {}
-                    }
+            match turn(closing.is_some(), &ask) {
+                Turn::Restart => {
+                    // It stays first in line, so the next switcher opens for it.
+                    pending.push_front(ask);
+                    restart = true;
+                    break;
                 }
-                Ask::Open => {}
-                Ask::Step(direction) => row.step(direction),
-                Ask::Pick => {
+                Turn::Ignore => {}
+                Turn::Step(direction) => row.step(direction),
+                Turn::Pick => {
                     live = None;
                     let chosen = row.chosen();
                     eprintln!("switcher: chose {} of {}", chosen + 1, items.len());
@@ -425,8 +445,11 @@ fn show(
                         to: Some(row.target),
                     });
                 }
-                Ask::Cancel => closing = Some(cancel(&mut row, from_front, now)),
+                Turn::Cancel => closing = Some(cancel(&mut row, from_front, now)),
             }
+        }
+        if restart {
+            break;
         }
         target.pump();
         if now - last_used > UNUSED && closing.is_none() {
@@ -540,18 +563,24 @@ fn show(
             }
         }
         if ending >= CLOSING {
-            eprintln!(
-                "switcher: closed, {slow} of {frames} frames were slow, {live_frames} live frames, {} pictures, {} icons, {} titles",
-                items.iter().filter(|i| i.picture.is_some()).count(),
-                items.iter().filter(|i| i.icon.is_some()).count(),
-                items.iter().filter(|i| i.title.is_some()).count(),
-            );
-            for item in items {
-                previews::keep(previews, item.window.handle, item.keep);
-            }
-            return Ok(());
+            break;
         }
     }
+    eprintln!(
+        "switcher: closed, {slow} of {frames} frames were slow, {live_frames} live frames, {} pictures, {} icons, {} titles",
+        items.iter().filter(|i| i.picture.is_some()).count(),
+        items.iter().filter(|i| i.icon.is_some()).count(),
+        items.iter().filter(|i| i.title.is_some()).count(),
+    );
+    for item in items {
+        previews::keep(previews, item.window.handle, item.keep);
+    }
+    drop(target);
+    if restart {
+        // The next picture of the screen must not have this switcher in it.
+        let _ = unsafe { DwmFlush() };
+    }
+    Ok(())
 }
 
 fn cancel(row: &mut Row, in_front: bool, now: Instant) -> Closing {
@@ -773,4 +802,21 @@ fn slide_by(c: Corners, by: f32) -> Corners {
 
 fn mix_point(a: [f32; 2], b: [f32; 2], t: f32) -> [f32; 2] {
     [mix(a[0], b[0], t), mix(a[1], b[1], t)]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_gesture_during_closing_ends_it_and_starts() {
+        assert_eq!(turn(true, &Ask::Open), Turn::Restart);
+        // The rest of the finished gesture does not move the closing row.
+        for ask in [Ask::Step(1), Ask::Pick, Ask::Cancel] {
+            assert_eq!(turn(true, &ask), Turn::Ignore, "{ask:?}");
+        }
+        assert_eq!(turn(false, &Ask::Step(-2)), Turn::Step(-2));
+        assert_eq!(turn(false, &Ask::Pick), Turn::Pick);
+        assert_eq!(turn(false, &Ask::Cancel), Turn::Cancel);
+    }
 }
