@@ -23,6 +23,9 @@ pub enum Input {
     End,
     Cancel,
     Shown(u32),
+    /// View 2 chose this gesture's window, unless there is none to bring
+    /// forward.
+    Picked(u32, Option<isize>),
     Failed(u32),
     Closed(u32),
     /// The process of View 2 could not start, or ended by itself.
@@ -47,6 +50,8 @@ pub enum Effect {
     Quit,
     /// End it now, and take whatever it shows off the screen.
     Kill,
+    /// Bring this window to the front.
+    Activate(isize),
     One(One),
 }
 
@@ -143,6 +148,17 @@ impl Route {
             Input::Shown(number) => {
                 if let Some(gesture) = self.current(number) {
                     gesture.shown = true;
+                }
+            }
+            Input::Picked(number, window) => {
+                // A process that was ended, as View 1 has its gesture, may still
+                // be heard. It moves nothing.
+                if self.running {
+                    effects.extend(window.map(Effect::Activate));
+                    // The choice is made, so no other view may take the gesture.
+                    if let Some(gesture) = self.current(number) {
+                        gesture.shown = true;
+                    }
                 }
             }
             Input::Closed(number) => {
@@ -385,6 +401,37 @@ mod tests {
         all(&mut route, &[Input::Shown(3), Input::End], now);
         assert_eq!(route.deadline(), Some(now + CLOSE_LIMIT));
         assert_eq!(route.on(Input::Tick, now + CLOSE_LIMIT), [Effect::Kill]);
+    }
+
+    #[test]
+    fn a_window_picked_in_view_2_never_goes_to_view_1() {
+        let (mut route, now) = (Route::default(), Instant::now());
+        // The finger lifts before the first picture is on the screen, and the
+        // limit for that passes right after View 2 chose the window.
+        all(
+            &mut route,
+            &[Input::Begin, Input::Add(1.0), Input::End],
+            now,
+        );
+        assert_eq!(
+            route.on(Input::Picked(1, Some(7)), now),
+            [Effect::Activate(7)]
+        );
+        assert_eq!(route.on(Input::Tick, now + SHOW_LIMIT), []);
+        assert_eq!(route.on(Input::Failed(1), now), [Effect::Kill]);
+    }
+
+    #[test]
+    fn a_pick_that_comes_after_view_1_took_the_gesture_moves_nothing() {
+        let (mut route, now) = (Route::default(), Instant::now());
+        all(
+            &mut route,
+            &[Input::Begin, Input::Add(1.0), Input::End],
+            now,
+        );
+        let given = route.on(Input::Tick, now + SHOW_LIMIT);
+        assert_eq!(given.last(), Some(&Effect::One(One::End)));
+        assert_eq!(route.on(Input::Picked(1, Some(7)), now), []);
     }
 
     #[test]

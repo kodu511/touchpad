@@ -431,10 +431,10 @@ impl Overlay {
                     deck.closing = true;
                     let chosen = deck.scene.chosen();
                     if chosen != 0 || !deck.from_front {
-                        let window = deck.windows[chosen].clone();
+                        let window = deck.windows[chosen].handle;
                         // Another thread, because Windows can take a moment.
                         thread::spawn(move || {
-                            if !open::activate(&window) {
+                            if !open::activate(window) {
                                 eprintln!("The chosen window did not come to the front.");
                             }
                         });

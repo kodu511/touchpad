@@ -146,6 +146,7 @@ impl Host {
                     Say::Shown(gesture) => Input::Shown(gesture),
                     Say::Failed(gesture) => Input::Failed(gesture),
                     Say::Closed(gesture) => Input::Closed(gesture),
+                    Say::Picked { gesture, window } => Input::Picked(gesture, window),
                 },
                 Ok(Note::Gone(number)) => {
                     if !self.runs(number) {
@@ -193,6 +194,14 @@ impl Host {
             Effect::Cancel => self.tell(Ask::Cancel),
             Effect::Quit => self.quit(),
             Effect::Kill => self.kill(),
+            // Another thread, because Windows can take a moment.
+            Effect::Activate(window) => {
+                thread::spawn(move || {
+                    if !open::activate(window) {
+                        eprintln!("The chosen window did not come to the front.");
+                    }
+                });
+            }
             Effect::One(One::Begin) => self.view_1.begin(),
             Effect::One(One::Add(cards)) => self.view_1.add(cards),
             Effect::One(One::End) => self.view_1.end(),

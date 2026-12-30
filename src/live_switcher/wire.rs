@@ -35,6 +35,9 @@ pub enum Say {
     Failed(u32),
     /// The switcher of this gesture left the screen.
     Closed(u32),
+    /// The finger lifted on a card. The app is to bring its window forward,
+    /// unless it is the one in front.
+    Picked { gesture: u32, window: Option<isize> },
     /// A newer picture of a window, with who owned it when it was taken.
     Keep(Kept),
     /// The window blocks capture now.
@@ -108,6 +111,12 @@ impl Say {
                 bytes.push(5);
                 handle(&mut bytes, *window);
             }
+            Self::Picked { gesture, window } => {
+                bytes.push(6);
+                number(&mut bytes, *gesture);
+                // No window has the handle 0.
+                handle(&mut bytes, window.unwrap_or(0));
+            }
         }
         to.write_all(&bytes)?;
         to.flush()
@@ -123,6 +132,10 @@ impl Say {
             3 => Self::Closed(read_number(from)?),
             4 => Self::Keep(read_kept(from)?),
             5 => Self::Forget(read_handle(from)?),
+            6 => Self::Picked {
+                gesture: read_number(from)?,
+                window: Some(read_handle(from)?).filter(|&window| window != 0),
+            },
             _ => return Err(io::ErrorKind::InvalidData.into()),
         }))
     }
@@ -233,6 +246,14 @@ mod tests {
                 picture: small(),
             }),
             Say::Forget(9),
+            Say::Picked {
+                gesture: 4,
+                window: Some(-5),
+            },
+            Say::Picked {
+                gesture: 5,
+                window: None,
+            },
         ];
         let mut bytes = Vec::new();
         for say in &says {

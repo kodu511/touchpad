@@ -368,17 +368,11 @@ pub(super) fn show(
                     live = None;
                     let chosen = row.chosen();
                     eprintln!("switcher: chose {} of {}", chosen + 1, items.len());
-                    // Lifting on the window in front changes nothing.
-                    if chosen != 0 || !from_front {
-                        // It comes to the front behind the switcher, on another
-                        // thread because Windows can take a moment.
-                        let window = items[chosen].window.clone();
-                        thread::spawn(move || {
-                            if !open::activate(&window) {
-                                eprintln!("The chosen window did not come to the front.");
-                            }
-                        });
-                    }
+                    // Lifting on the window in front changes nothing. The app
+                    // brings the window forward, behind the switcher, as only it
+                    // knows whether View 1 has this gesture by now.
+                    let window = (chosen != 0 || !from_front).then(|| items[chosen].window.handle);
+                    say(Say::Picked { gesture, window });
                     closing = Some(Closing {
                         at: now,
                         to: Some(row.target),

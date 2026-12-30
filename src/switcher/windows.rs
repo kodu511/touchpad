@@ -234,8 +234,8 @@ unsafe extern "system" fn find_child(child: HWND, param: LPARAM) -> BOOL {
 
 /// Brings a window to the front, and opens it again if it is minimized. Returns
 /// whether it is in front afterwards.
-pub fn activate(window: &Window) -> bool {
-    let hwnd = window.hwnd();
+pub fn activate(window: isize) -> bool {
+    let hwnd = HWND(window as _);
     if !unsafe { IsWindow(Some(hwnd)) }.as_bool() {
         return false;
     }
@@ -862,7 +862,7 @@ mod tests {
         };
         assert!(picture(&gone, (100, 100), |_, _, _| ()).is_none());
         assert!(icon(&gone, 32).is_none());
-        assert!(!activate(&gone));
+        assert!(!activate(gone.handle));
     }
 
     #[test]
