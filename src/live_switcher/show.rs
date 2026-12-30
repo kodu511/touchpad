@@ -397,7 +397,7 @@ pub(super) fn show(
         }
         if closing.is_some() {
             live = None;
-        } else if live.is_some() && !open::can_capture(items[0].window.handle) {
+        } else if items[0].picture.is_some() && !open::can_capture(items[0].window.handle) {
             // It blocks capture now, so no older picture of it may stay.
             live = None;
             items[0].picture = None;
