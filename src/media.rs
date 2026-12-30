@@ -165,9 +165,8 @@ fn run(commands: &Receiver<Command>, show: impl Fn(f64, f64), no_track: impl Fn(
                     video.jump();
                     last_seek = newest(last_seek, video.jumped());
                 }
-                // The slide starts from there and takes over, so it is used once.
-                let last = last_seek.take();
-                target = choose(&mut manager, full_mm, last.as_ref(), &show);
+                // Kept, because a slide that never jumps leaves the player there.
+                target = choose(&mut manager, full_mm, last_seek.as_ref(), &show);
             }
             Ok(Command::Move { mm, video_speed }) => match &mut target {
                 // The slide takes over from here once the video has loaded.
