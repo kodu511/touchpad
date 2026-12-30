@@ -7,6 +7,7 @@
 use std::io::{BufReader, Write};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
+use std::sync::LazyLock;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -15,6 +16,7 @@ use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::WindowsAndMessaging::IsIconic;
 
 use super::child::ARGUMENT;
+use super::job::Job;
 use super::route::{Effect, Input, One, Route};
 use super::wire::{Ask, Kept, Say};
 use crate::switcher::previews::{self, Shared};
@@ -287,6 +289,7 @@ fn spawn(
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()?;
+    tie(&child);
     let (Some(mut to), Some(from)) = (child.stdin.take(), child.stdout.take()) else {
         return Err(std::io::ErrorKind::BrokenPipe.into());
     };
@@ -313,6 +316,23 @@ fn spawn(
         child,
         input,
     })
+}
+
+/// Ties a process to the life of the app. View 2 works without this, but a
+/// process that hangs could then stay behind.
+fn tie(child: &Child) {
+    // One job for as long as the app runs, so it also holds a process that a
+    // thread still waits for.
+    static JOB: LazyLock<Option<Job>> = LazyLock::new(|| {
+        Job::new()
+            .inspect_err(|e| eprintln!("View 2 has no job object: {e}"))
+            .ok()
+    });
+    if let Some(job) = &*JOB
+        && let Err(e) = job.add(child)
+    {
+        eprintln!("View 2 could not be added to the job object: {e}");
+    }
 }
 
 #[cfg(test)]

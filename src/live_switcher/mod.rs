@@ -5,6 +5,7 @@
 mod child;
 mod draw;
 mod host;
+mod job;
 mod live;
 mod motion;
 mod route;
