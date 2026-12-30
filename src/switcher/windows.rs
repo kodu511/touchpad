@@ -509,6 +509,35 @@ pub fn can_capture(window: isize) -> bool {
     found.is_ok() && protection == WDA_NONE.0
 }
 
+/// Which windows of an open switcher block capture, by their place in its list.
+/// One that has blocked it stays so until the switcher closes, so no picture of
+/// it comes back. A window that is gone counts too, as it cannot be asked.
+pub struct Blocked(Vec<bool>);
+
+impl Blocked {
+    /// Notes the windows that block it as the switcher opens. They get no
+    /// pictures, and none of them is in a picture of the screen.
+    pub fn new(windows: &[Window], can_capture: impl Fn(isize) -> bool) -> Self {
+        Self(windows.iter().map(|w| !can_capture(w.handle)).collect())
+    }
+
+    /// The windows that have started to block it since the last look.
+    pub fn newly(&mut self, windows: &[Window], can_capture: impl Fn(isize) -> bool) -> Vec<usize> {
+        let mut newly = Vec::new();
+        for (index, (blocked, window)) in self.0.iter_mut().zip(windows).enumerate() {
+            if !*blocked && !can_capture(window.handle) {
+                *blocked = true;
+                newly.push(index);
+            }
+        }
+        newly
+    }
+
+    pub fn has(&self, index: usize) -> bool {
+        self.0.get(index) == Some(&true)
+    }
+}
+
 /// The process and the thread that own a window, which tell windows apart when
 /// Windows gives the handle of a closed one to a new one.
 pub fn owner(window: isize) -> Option<(u32, u32)> {
@@ -797,6 +826,24 @@ mod tests {
         unsafe { DestroyWindow(window) }.unwrap();
         assert!(!can_capture(handle));
         assert_eq!(owner(handle), None);
+    }
+
+    #[test]
+    fn a_window_that_starts_to_block_capture_is_named_once_and_stays_blocked() {
+        let windows: Vec<_> = (1..=3)
+            .map(|handle| Window {
+                handle,
+                title: String::new(),
+                frame: rect(0, 0, 1, 1),
+                minimized: false,
+            })
+            .collect();
+        // The third blocks capture from the start, and the second starts to.
+        let mut blocked = Blocked::new(&windows, |window| window != 3);
+        assert!(blocked.newly(&windows, |window| window != 3).is_empty());
+        assert_eq!(blocked.newly(&windows, |window| window == 1), [1]);
+        assert!(blocked.newly(&windows, |_| true).is_empty());
+        assert!(!blocked.has(0) && blocked.has(1) && blocked.has(2));
     }
 
     #[test]

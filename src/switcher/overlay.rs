@@ -14,7 +14,7 @@ use windows::core::{PCWSTR, Result, w};
 
 use super::Place;
 use super::loader::{COARSEST, Loaded, Loader, NO_PICTURE, picture_size};
-use super::preview::{Live, Preview};
+use super::preview::Preview;
 use super::previews::{self, Shared};
 use super::render::{Renderer, Texture};
 use super::scene::{Card, Scene, card_size};
@@ -26,7 +26,10 @@ const WM_WAKE: u32 = WM_APP;
 /// Frees an unused early capture if no slide follows a finger landing.
 const FREE_TIMER: usize = 1;
 const PREVIEW_TIMER: usize = 2;
+const PROTECT_TIMER: usize = 3;
 const FREE_MS: u32 = 2_000;
+/// How often an open deck looks for a window that has started to block capture.
+const PROTECT_MS: u32 = 50;
 
 /// How long the first frame waits for the picture of the window in front.
 /// Without it, a card with an icon would cover the window for a moment.
@@ -273,6 +276,7 @@ impl Early {
 /// The open windows of one slide.
 struct Deck {
     windows: Vec<Window>,
+    blocked: open::Blocked,
     /// Whether the first card is the window in front.
     from_front: bool,
     scene: Scene,
@@ -479,6 +483,7 @@ impl Overlay {
         if windows.is_empty() {
             return Ok(());
         }
+        let blocked = open::Blocked::new(&windows, open::can_capture);
         let renderer = self
             .renderer
             .insert(Renderer::new(Some(self.window), monitor.size())?);
@@ -554,8 +559,11 @@ impl Overlay {
             monitor.scale,
             self.window.0 as isize,
         );
+        // It wakes the thread while the deck stands still.
+        unsafe { SetTimer(Some(self.window), PROTECT_TIMER, PROTECT_MS, None) };
         self.deck = Some(Deck {
             windows,
+            blocked,
             from_front,
             scene,
             scale: monitor.scale,
@@ -582,6 +590,15 @@ impl Overlay {
         if deck.closing {
             deck.live = None;
         }
+        // A window can start to block capture while the deck is open.
+        for index in deck.blocked.newly(&deck.windows, open::can_capture) {
+            previews::lock(&self.previews).forget(deck.windows[index].handle);
+            renderer.reduce_picture(index, NO_PICTURE);
+            if index == 0 {
+                deck.live = None;
+            }
+            deck.last.get_or_insert_with(Instant::now);
+        }
         let live = deck.live.as_ref().and_then(|live| {
             let frame = live.frames.try_recv().ok()?;
             live.next();
@@ -589,6 +606,8 @@ impl Overlay {
         });
         while let Ok(loaded) = deck.loader.loaded.try_recv() {
             match loaded {
+                // It was taken before its window blocked capture.
+                Loaded::Picture(index, _) if deck.blocked.has(index) => continue,
                 // A live picture is newer than the one that the loader took.
                 Loaded::Picture(0, _) if deck.has_live_frame => continue,
                 Loaded::Picture(index, picture) => {
@@ -610,27 +629,16 @@ impl Overlay {
             // What arrives does not move, so this frame has to be asked for.
             deck.last.get_or_insert_with(Instant::now);
         }
-        let id = deck.windows[0].handle;
-        match live {
-            Some(Live::Picture(picture)) => {
-                deck.has_live_frame = true;
-                previews::keep(&self.previews, id, picture.small());
-                let detail = deck.loader.wanted(0);
-                if detail != NO_PICTURE {
-                    renderer.set_picture(0, picture);
-                    renderer.reduce_picture(0, detail);
-                    deck.scene.picture_arrived(0);
-                    deck.last.get_or_insert_with(Instant::now);
-                }
-            }
-            Some(Live::Protected) => {
-                previews::lock(&self.previews).forget(id);
-                renderer.reduce_picture(0, NO_PICTURE);
-                deck.live = None;
-                deck.has_live_frame = true;
+        if let Some(picture) = live {
+            deck.has_live_frame = true;
+            previews::keep(&self.previews, deck.windows[0].handle, picture.small());
+            let detail = deck.loader.wanted(0);
+            if detail != NO_PICTURE {
+                renderer.set_picture(0, picture);
+                renderer.reduce_picture(0, detail);
+                deck.scene.picture_arrived(0);
                 deck.last.get_or_insert_with(Instant::now);
             }
-            None => {}
         }
     }
 
@@ -667,6 +675,7 @@ impl Overlay {
     /// Takes the deck off the screen and immediately frees its buffers and pictures.
     fn close(&mut self) {
         let _ = unsafe { ShowWindow(self.window, SW_HIDE) };
+        let _ = unsafe { KillTimer(Some(self.window), PROTECT_TIMER) };
         self.renderer = None;
         self.early = None;
         if !previews::lock(&self.previews).is_empty() {

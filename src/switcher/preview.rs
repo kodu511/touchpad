@@ -14,15 +14,8 @@ use super::windows::{self as open, Window};
 /// The rest between two pictures, which each take 20 to 35 ms.
 const PAUSE: Duration = Duration::from_millis(40);
 
-pub enum Live {
-    Picture(Texture),
-    /// The window now keeps its content from screen capture, so no older picture
-    /// of it may stay on the screen.
-    Protected,
-}
-
 pub struct Preview {
-    pub frames: Receiver<Live>,
+    pub frames: Receiver<Texture>,
     /// Asks for the next picture, so only one is ever on its way. Dropping it
     /// ends the thread.
     next: Sender<()>,
@@ -35,17 +28,12 @@ impl Preview {
         thread::spawn(move || {
             loop {
                 thread::sleep(PAUSE);
-                let frame = if open::can_capture(window.handle) {
-                    open::picture(&window, limit, |w, h, pixels| {
-                        Texture::new((w, h), pixels, 0)
-                    })
-                    .flatten()
-                    .map(Live::Picture)
-                } else {
-                    Some(Live::Protected)
-                };
+                let frame = open::picture(&window, limit, |w, h, pixels| {
+                    Texture::new((w, h), pixels, 0)
+                })
+                .flatten();
                 let Some(frame) = frame else {
-                    // A window that hangs gives no picture for now.
+                    // A window that hangs or blocks capture gives no picture.
                     if asked.try_recv() == Err(TryRecvError::Disconnected) {
                         return;
                     }

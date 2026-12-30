@@ -258,6 +258,9 @@ pub(super) fn show(
         eprintln!("switcher: no windows are open");
         return Ok(());
     }
+    let mut blocked = open::Blocked::new(&windows, open::can_capture);
+    // Set once a window that may be in the picture of the screen blocks capture.
+    let mut screen_hidden = false;
     let screen = monitor.area;
     let painter = painter_for(painter, unsafe {
         MonitorFromRect(&screen, MONITOR_DEFAULTTONEAREST)
@@ -281,7 +284,8 @@ pub(super) fn show(
     let gathering = gather(&windows, scale, monitor.size());
     let has_first = first.is_some();
     let mut items: Vec<Item> = windows
-        .into_iter()
+        .iter()
+        .cloned()
         .map(|window| {
             let frame = window.frame;
             let shape = [
@@ -383,6 +387,8 @@ pub(super) fn show(
             match found {
                 Found::Icon(p) => item.icon = painter.upload(&p).ok(),
                 Found::Title(p) => item.title = painter.upload(&p).ok(),
+                // It was taken before its window blocked capture.
+                Found::Photo(..) if blocked.has(i) => {}
                 Found::Photo(p, small) => {
                     item.keep = small;
                     // The first card already shows the screen, or live frames.
@@ -395,14 +401,17 @@ pub(super) fn show(
                 }
             }
         }
-        if closing.is_some() {
+        // No older picture of a window that blocks capture now may stay.
+        for i in blocked.newly(&windows, open::can_capture) {
+            let item = &mut items[i];
+            item.picture = None;
+            item.keep = None;
+            // One that only closed leaves the picture of the screen as it is.
+            screen_hidden |= !item.window.minimized && open::owner(item.window.handle).is_some();
+            say(Say::Forget(item.window.handle));
+        }
+        if closing.is_some() || blocked.has(0) {
             live = None;
-        } else if items[0].picture.is_some() && !open::can_capture(items[0].window.handle) {
-            // It blocks capture now, so no older picture of it may stay.
-            live = None;
-            items[0].picture = None;
-            items[0].keep = None;
-            say(Say::Forget(items[0].window.handle));
         } else if let Some(source) = &mut live {
             match source.update(painter, &mut items[0].picture) {
                 Ok(true) => live_frames += 1,
@@ -460,7 +469,7 @@ pub(super) fn show(
                 0.0
             },
         };
-        painter.backdrop(&target, &behind, opened * (1.0 - closed));
+        painter.backdrop(&target, &behind, opened * (1.0 - closed), screen_hidden);
         scene.draw(&items, arrange(&sizes, row.at, size), &mut previous);
         if ending > FADE_FROM {
             target.fade(((CLOSING - ending) / (CLOSING - FADE_FROM)).clamp(0.0, 1.0));
@@ -477,6 +486,7 @@ pub(super) fn show(
             if closing.is_none()
                 && from_front
                 && !items[0].window.minimized
+                && !blocked.has(0)
                 && open::can_capture(items[0].window.handle)
             {
                 live = Live::start(&painter.device, items[0].window.handle)

@@ -409,13 +409,14 @@ impl Painter {
     }
 
     /// Draws the screen as it was, blurred and darkened. 0 leaves it as it was, 1 is all the way.
-    pub fn backdrop(&self, target: &Target, screen: &Texture, amount: f32) {
+    /// A hidden screen is drawn black.
+    pub fn backdrop(&self, target: &Target, screen: &Texture, amount: f32, hidden: bool) {
         // The same blur on every screen size.
         let most = (target.size[1] / 1080.0).log2() + 4.9;
         let settings = Settings {
             area: [0.0, 0.0, target.size[0], target.size[1]],
             lod: amount * most,
-            light: 1.0 - 0.68 * amount,
+            light: if hidden { 0.0 } else { 1.0 - 0.68 * amount },
             plain: amount,
             ..blank(target)
         };

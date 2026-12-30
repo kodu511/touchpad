@@ -38,7 +38,7 @@ Sliding along an edge can press Ctrl+Tab, but it cannot switch windows. Alt+Tab 
 7. The overlay is on the monitor of the window in front.
 8. With no open windows, nothing appears.
 9. The window in front stays live in its card.
-10. A minimized window shows the last picture that was kept of it. A window that blocks screen capture shows its icon. If it starts to block capture while the switcher is open, its picture goes at once.
+10. A minimized window shows the last picture that was kept of it. A window that blocks screen capture shows its icon. If any window starts to block capture while the switcher is open, its picture goes within a moment, also when its card is not the chosen one.
 
 ## The animation
 
@@ -78,7 +78,7 @@ A minimized window has no picture to take, so each view keeps small copies of th
 
 ## View 2
 
-View 2 shows the windows as a flat row over the blurred desktop, drawn with Direct3D 11 and DirectComposition. The row wraps, the side windows step back a little, and fast movement blurs like in a camera. The window in front shrinks into the row, its card stays live through Windows Graphics Capture without the yellow border, and the chosen window grows back into its real place. The finger moves it by the same rule as the deck, and it follows the animation setting of Windows in the same way. The overlay takes no click and no focus.
+View 2 shows the windows as a flat row over the blurred desktop, drawn with Direct3D 11 and DirectComposition. The row wraps, the side windows step back a little, and fast movement blurs like in a camera. The window in front shrinks into the row, its card stays live through Windows Graphics Capture without the yellow border, and the chosen window grows back into its real place. The finger moves it by the same rule as the deck, and it follows the animation setting of Windows in the same way. The overlay takes no click and no focus. The desktop behind the row is one picture, taken as the switcher opens. If a window that may be in it starts to block capture, View 2 draws black there instead.
 
 It runs as `touchpad live-switcher`, a process of its own. Releasing the Direct3D device inside the app left about 15 MB of private bytes behind on this laptop, which with the app and the kept pictures reaches its limit of 30 MB. The app starts the process when a finger lands on an edge with this action and ends it 5 seconds after its last use. The two talk over the input and output pipes of the process. Kept pictures go only that way.
 
