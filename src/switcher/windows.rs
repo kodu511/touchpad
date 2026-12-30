@@ -239,13 +239,7 @@ pub fn activate(window: &Window) -> bool {
     if !unsafe { IsWindow(Some(hwnd)) }.as_bool() {
         return false;
     }
-    // An open dialog blocks the window that owns it, so the dialog goes in front.
-    // Other popups, such as a search box, leave the window enabled.
-    let is_blocked = !unsafe { IsWindowEnabled(hwnd) }.as_bool();
-    let dialog = with_owners(last_popup(hwnd))
-        .take_while(|&window| window != hwnd)
-        .find(|&window| is_blocked && is_shown(window));
-    let target = dialog.unwrap_or(hwnd);
+    let target = to_bring_forward(hwnd);
 
     // Windows only lets the process with the last input change the window in
     // front. An empty mouse move makes that this process, without any key.
@@ -277,6 +271,17 @@ pub fn activate(window: &Window) -> bool {
         }
         thread::sleep(Duration::from_millis(5));
     }
+}
+
+/// The window that goes to the front for this one. An open dialog blocks the
+/// window that owns it, so the dialog goes in front. Other popups, such as a
+/// search box, leave the window enabled.
+fn to_bring_forward(hwnd: HWND) -> HWND {
+    let is_blocked = !unsafe { IsWindowEnabled(hwnd) }.as_bool();
+    with_owners(last_popup(hwnd))
+        .take_while(|&window| window != hwnd)
+        .find(|&window| is_blocked && is_shown(window))
+        .unwrap_or(hwnd)
 }
 
 /// Opens a minimized window again, without waiting for a program that hangs.
@@ -747,7 +752,7 @@ mod tests {
     use windows::Win32::System::StationsAndDesktops::{
         CloseDesktop, CreateDesktopW, DESKTOP_CONTROL_FLAGS, HDESK, SetThreadDesktop,
     };
-    use windows::Win32::UI::Input::KeyboardAndMouse::SetActiveWindow;
+    use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, SetActiveWindow};
     use windows::Win32::UI::WindowsAndMessaging::{
         CreateIconIndirect, CreateWindowExW, DestroyWindow, SetWindowDisplayAffinity,
         SetWindowTextW, WDA_EXCLUDEFROMCAPTURE, WDA_MONITOR, WS_POPUP, WS_VISIBLE,
@@ -848,9 +853,15 @@ mod tests {
         assert_eq!(unsafe { GetLastActivePopup(main) }, popup);
         assert_eq!(representative(main), main);
         assert_eq!(representative(popup), main);
+        // The popup leaves the window enabled, so the window itself comes forward.
+        assert_eq!(to_bring_forward(main), main);
 
         unsafe { SetWindowTextW(popup, w!("Dialog")) }.unwrap();
         assert_eq!(representative(main), popup);
+        // A dialog blocks its owner, so switching to the owner shows the dialog.
+        let _ = unsafe { EnableWindow(main, false) };
+        assert_eq!(to_bring_forward(main), popup);
+        assert_eq!(to_bring_forward(popup), popup);
         unsafe { DestroyWindow(main) }.unwrap();
     }
 
