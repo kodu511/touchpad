@@ -60,12 +60,18 @@ A slide along the full edge covers the whole video, so a long video moves fast. 
 
 Choose Windows for an edge in settings to switch between open windows.
 
-In General, click **Window switcher** to alternate between **View 1** (original deck) and **View 2** (animated row with a blurred desktop). Both views keep the starting window live while you browse. The row wraps in both directions. At default sensitivity, each 10 mm of finger movement advances one window.
+The switcher has two views. In General, click **Window switcher** to change between them.
 
-- Slide along the edge to move through the deck of open windows, in the order of Alt+Tab.
-- Lift the finger to bring the chosen window to the front.
+- View 1 is the default. It shows the windows as a deck of cards.
+- View 2 shows them as a row over the blurred desktop, drawn on the graphics card. It takes about 150 MB of memory while it is open and gives it back 5 seconds after its last use. If the graphics card cannot show it, View 1 takes its place.
+
+Both work the same way.
+
+- Slide along the edge to move through the open windows, in the order of Alt+Tab. At default sensitivity each 10 mm is one window, and a quick short slide goes to the window you used before.
+- Lift the finger to bring the chosen window to the front. Lifting on the first card changes nothing.
 - A second finger or a held mouse button cancels, and so does pausing the app. The window in front then stays there.
-- Minimized windows open again if you choose them. Both views use the last saved preview when available, or the program icon.
+- The window you start from stays live in its card. A minimized window shows the last picture kept of it, or else the program's icon. Windows that block screen capture show only their icon.
+- Minimized windows open again if you choose them.
 
 ### Taps
 
