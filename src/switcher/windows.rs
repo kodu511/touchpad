@@ -781,7 +781,13 @@ mod tests {
         .unwrap();
         let handle = window.0 as isize;
         assert!(can_capture(handle));
-        unsafe { SetWindowDisplayAffinity(window, WDA_EXCLUDEFROMCAPTURE) }.unwrap();
+        // Windows allows this only while it composes the desktop, which a build
+        // server may not do. There is then no protected window to test with.
+        if let Err(e) = unsafe { SetWindowDisplayAffinity(window, WDA_EXCLUDEFROMCAPTURE) } {
+            println!("This desktop cannot protect a window: {e}");
+            unsafe { DestroyWindow(window) }.unwrap();
+            return;
+        }
         assert!(!can_capture(handle));
         unsafe { SetWindowDisplayAffinity(window, WDA_MONITOR) }.unwrap();
         assert!(!can_capture(handle));
