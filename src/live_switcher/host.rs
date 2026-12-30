@@ -1,0 +1,297 @@
+//! The app's side of View 2. A thread runs its process and passes it the slide,
+//! and gives the slide to View 1 if View 2 cannot show it.
+//!
+//! View 2 has a process of its own because Direct3D and its driver keep tens of
+//! megabytes after the device is released. Ending the process gives them back.
+
+use std::io::{BufReader, Write};
+use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use windows::Win32::Foundation::HWND;
+use windows::Win32::UI::WindowsAndMessaging::IsIconic;
+
+use super::child::ARGUMENT;
+use super::route::{Effect, Input, One, Route};
+use super::wire::{Ask, Kept, Say};
+use crate::switcher::previews::{self, Shared};
+use crate::switcher::{self, windows as open};
+
+/// How often closed windows leave the kept pictures, while there are some.
+const PRUNE: Duration = Duration::from_millis(500);
+/// A process that was asked to end is ended if it is still there this long.
+const GRACE: Duration = Duration::from_secs(2);
+
+enum Note {
+    Slide(Input),
+    /// What a process said, and which one it was.
+    Heard(u32, Say),
+    Gone(u32),
+    Stop,
+}
+
+/// Sends the slide to View 2. Dropping it ends the process.
+pub struct Switcher {
+    notes: Sender<Note>,
+}
+
+impl Switcher {
+    /// `view_1` takes over when View 2 cannot. With a point, only the screen
+    /// that has it is shown.
+    pub fn start(view_1: switcher::Switcher, previews: Shared, point: Option<(i32, i32)>) -> Self {
+        let program = std::env::current_exe().unwrap_or_default();
+        Self::start_as(program, view_1, previews, point)
+    }
+
+    /// Like `start`, but runs View 2 from this program, as a test must.
+    pub fn start_as(
+        program: PathBuf,
+        view_1: switcher::Switcher,
+        previews: Shared,
+        point: Option<(i32, i32)>,
+    ) -> Self {
+        let (notes, inbox) = channel();
+        let host = Host {
+            program,
+            point,
+            previews,
+            view_1,
+            notes: notes.clone(),
+            process: None,
+            started: 0,
+        };
+        thread::spawn(move || host.run(&inbox));
+        Self { notes }
+    }
+
+    /// A finger landed where a slide could open the switcher.
+    pub fn prepare(&self) {
+        self.send(Input::Prepare);
+    }
+
+    pub fn begin(&self) {
+        self.send(Input::Begin);
+    }
+
+    /// Moves by a number of cards. Positive goes to the next window.
+    pub fn add(&self, cards: f32) {
+        self.send(Input::Add(cards));
+    }
+
+    /// The finger lifted, so the chosen window comes to the front.
+    pub fn end(&self) {
+        self.send(Input::End);
+    }
+
+    pub fn cancel(&self) {
+        self.send(Input::Cancel);
+    }
+
+    fn send(&self, input: Input) {
+        let _ = self.notes.send(Note::Slide(input));
+    }
+}
+
+impl Drop for Switcher {
+    fn drop(&mut self) {
+        let _ = self.notes.send(Note::Stop);
+    }
+}
+
+struct Process {
+    number: u32,
+    child: Child,
+    /// A thread writes these, so a process that stops reading cannot stop this one.
+    input: Sender<Vec<u8>>,
+}
+
+struct Host {
+    program: PathBuf,
+    point: Option<(i32, i32)>,
+    previews: Shared,
+    view_1: switcher::Switcher,
+    notes: Sender<Note>,
+    process: Option<Process>,
+    started: u32,
+}
+
+impl Host {
+    fn run(mut self, inbox: &Receiver<Note>) {
+        let mut route = Route::default();
+        loop {
+            let now = Instant::now();
+            let prune = (!previews::lock(&self.previews).is_empty()).then(|| now + PRUNE);
+            let next = [route.deadline(), prune].into_iter().flatten().min();
+            let note = match next {
+                Some(at) => inbox.recv_timeout(at.saturating_duration_since(now)),
+                None => inbox.recv().map_err(|_| RecvTimeoutError::Disconnected),
+            };
+            let input = match note {
+                Ok(Note::Slide(input)) => input,
+                Ok(Note::Heard(number, say)) => match say {
+                    Say::Keep { window, picture } => {
+                        previews::keep(&self.previews, window, Some(picture));
+                        continue;
+                    }
+                    Say::Forget(window) => {
+                        previews::lock(&self.previews).forget(window);
+                        continue;
+                    }
+                    // What an ended process still had to say does not count.
+                    _ if !self.runs(number) => continue,
+                    Say::Shown(gesture) => Input::Shown(gesture),
+                    Say::Failed(gesture) => Input::Failed(gesture),
+                    Say::Closed(gesture) => Input::Closed(gesture),
+                },
+                Ok(Note::Gone(number)) => {
+                    if !self.runs(number) {
+                        continue;
+                    }
+                    self.kill();
+                    Input::Gone
+                }
+                Err(RecvTimeoutError::Timeout) => {
+                    previews::lock(&self.previews).prune(open::owner);
+                    Input::Tick
+                }
+                Ok(Note::Stop) | Err(RecvTimeoutError::Disconnected) => break,
+            };
+            let mut effects = route.on(input, Instant::now());
+            while !effects.is_empty() {
+                let mut more = Vec::new();
+                for effect in effects {
+                    if !self.carry_out(effect) {
+                        more = route.on(Input::Gone, Instant::now());
+                        break;
+                    }
+                }
+                effects = more;
+            }
+        }
+        self.kill();
+    }
+
+    /// Returns false if View 2 could not start.
+    fn carry_out(&mut self, effect: Effect) -> bool {
+        match effect {
+            Effect::Start => return self.start(),
+            Effect::Open(gesture) => {
+                let kept = self.kept();
+                self.tell(Ask::Open { gesture, kept });
+            }
+            Effect::Step(cards) => self.tell(Ask::Step(cards)),
+            Effect::Pick => self.tell(Ask::Pick),
+            Effect::Cancel => self.tell(Ask::Cancel),
+            Effect::Quit => self.quit(),
+            Effect::Kill => self.kill(),
+            Effect::One(One::Begin) => self.view_1.begin(),
+            Effect::One(One::Add(cards)) => self.view_1.add(cards),
+            Effect::One(One::End) => self.view_1.end(),
+            Effect::One(One::Cancel) => self.view_1.cancel(),
+        }
+        true
+    }
+
+    fn runs(&self, number: u32) -> bool {
+        self.process.as_ref().is_some_and(|p| p.number == number)
+    }
+
+    fn start(&mut self) -> bool {
+        self.kill();
+        self.started = self.started.wrapping_add(1);
+        self.process = spawn(&self.program, self.point, self.started, &self.notes)
+            .inspect_err(|e| eprintln!("View 2 could not start: {e}"))
+            .ok();
+        self.process.is_some()
+    }
+
+    fn tell(&self, ask: Ask) {
+        if let Some(process) = &self.process {
+            let _ = process.input.send(ask.bytes());
+        }
+    }
+
+    /// The kept pictures of minimized windows, which View 2 cannot take itself.
+    fn kept(&self) -> Vec<Kept> {
+        previews::lock(&self.previews)
+            .all()
+            .filter(|&(window, ..)| unsafe { IsIconic(HWND(window as _)) }.as_bool())
+            .map(|(window, owner, picture)| Kept {
+                window,
+                owner,
+                picture: picture.clone(),
+            })
+            .collect()
+    }
+
+    /// Closing its input is how the process learns to end.
+    fn quit(&mut self) {
+        if let Some(Process {
+            mut child, input, ..
+        }) = self.process.take()
+        {
+            drop(input);
+            thread::spawn(move || {
+                let until = Instant::now() + GRACE;
+                while matches!(child.try_wait(), Ok(None)) && Instant::now() < until {
+                    thread::sleep(Duration::from_millis(50));
+                }
+                let _ = child.kill();
+                let _ = child.wait();
+            });
+        }
+    }
+
+    fn kill(&mut self) {
+        if let Some(mut process) = self.process.take() {
+            let _ = process.child.kill();
+            let _ = process.child.wait();
+        }
+    }
+}
+
+fn spawn(
+    program: &PathBuf,
+    point: Option<(i32, i32)>,
+    number: u32,
+    notes: &Sender<Note>,
+) -> std::io::Result<Process> {
+    let mut command = Command::new(program);
+    command.arg(ARGUMENT);
+    if let Some((x, y)) = point {
+        command.arg(format!("{x},{y}"));
+    }
+    let mut child = command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()?;
+    let (Some(mut to), Some(from)) = (child.stdin.take(), child.stdout.take()) else {
+        return Err(std::io::ErrorKind::BrokenPipe.into());
+    };
+    let (input, messages) = channel::<Vec<u8>>();
+    thread::spawn(move || {
+        for message in messages {
+            if to.write_all(&message).and_then(|()| to.flush()).is_err() {
+                break;
+            }
+        }
+    });
+    let notes = notes.clone();
+    thread::spawn(move || {
+        let mut from = BufReader::new(from);
+        while let Ok(Some(say)) = Say::read(&mut from) {
+            if notes.send(Note::Heard(number, say)).is_err() {
+                return;
+            }
+        }
+        let _ = notes.send(Note::Gone(number));
+    });
+    Ok(Process {
+        number,
+        child,
+        input,
+    })
+}

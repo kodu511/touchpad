@@ -14,8 +14,8 @@ use crate::keys;
 use crate::level::Slider;
 use crate::live_switcher;
 use crate::media::Media;
-use crate::switcher::previews::Shared;
-use crate::switcher::{self, Switcher};
+use crate::switcher::Switcher;
+use crate::switcher::previews::{self, Shared};
 use crate::volume::Volume;
 
 /// How far the finger moves for each key press or wheel notch.
@@ -43,6 +43,8 @@ pub struct Actions {
     external: Slider,
     media: Media,
     switcher: Switcher,
+    /// View 2, once a slide needs it. It gives the slide to View 1 if it cannot
+    /// show it.
     live_switcher: Option<live_switcher::Switcher>,
     /// The small pictures that both views keep.
     previews: Shared,
@@ -61,34 +63,14 @@ struct Slide {
 
 enum Kind {
     Volume,
-    Brightness {
-        laptop: bool,
-        external: bool,
-    },
-    Video {
-        width_mm: f64,
-    },
-    Keys {
-        keys: KeyPair,
-        steps: Steps,
-    },
-    Track {
-        steps: Steps,
-        done: bool,
-    },
-    Scroll {
-        horizontal: bool,
-        steps: Steps,
-    },
-    Zoom {
-        steps: Steps,
-    },
+    Brightness { laptop: bool, external: bool },
+    Video { width_mm: f64 },
+    Keys { keys: KeyPair, steps: Steps },
+    Track { steps: Steps, done: bool },
+    Scroll { horizontal: bool, steps: Steps },
+    Zoom { steps: Steps },
     Windows,
-    /// Where the finger is and which card is chosen, in cards from the first.
-    LiveWindows {
-        finger: f64,
-        chosen: i64,
-    },
+    LiveWindows,
 }
 
 struct KeyPair {
@@ -136,12 +118,26 @@ impl Actions {
             return;
         }
         if config.live_switcher {
-            let previews = &self.previews;
-            self.live_switcher.get_or_insert_with(|| {
-                live_switcher::Switcher::start(display::test_point(), previews.clone())
-            });
+            self.live_switcher().prepare();
         } else {
             self.switcher.prepare();
+        }
+    }
+
+    fn live_switcher(&mut self) -> &live_switcher::Switcher {
+        self.live_switcher.get_or_insert_with(|| {
+            live_switcher::Switcher::start(
+                self.switcher.clone(),
+                self.previews.clone(),
+                display::test_point(),
+            )
+        })
+    }
+
+    /// Releases View 2 and the kept pictures when View 1 is chosen again.
+    pub fn leave_view_2(&mut self) {
+        if self.live_switcher.take().is_some() {
+            previews::lock(&self.previews).clear();
         }
     }
 
@@ -204,16 +200,8 @@ impl Actions {
             Action::Zoom => Kind::Zoom { steps },
             Action::Windows if config.live_switcher => {
                 self.bar.begin(edge, None);
-                let previews = &self.previews;
-                self.live_switcher
-                    .get_or_insert_with(|| {
-                        live_switcher::Switcher::start(display::test_point(), previews.clone())
-                    })
-                    .open();
-                Kind::LiveWindows {
-                    finger: 0.0,
-                    chosen: 0,
-                }
+                self.live_switcher().begin();
+                Kind::LiveWindows
             }
             Action::Windows => {
                 self.bar.begin(edge, None);
@@ -291,14 +279,9 @@ impl Actions {
                 }
             }
             Kind::Windows => self.switcher.add((mm / WINDOW_MM) as f32),
-            Kind::LiveWindows { finger, chosen } => {
-                *finger += mm / WINDOW_MM;
-                let cards = switcher::cards_to_go(*finger - *chosen as f64);
-                *chosen += cards;
-                if cards != 0
-                    && let Some(switcher) = &self.live_switcher
-                {
-                    switcher.step(cards as i32);
+            Kind::LiveWindows => {
+                if let Some(switcher) = &self.live_switcher {
+                    switcher.add((mm / WINDOW_MM) as f32);
                 }
             }
         }
@@ -326,12 +309,12 @@ impl Actions {
                     self.switcher.end();
                 }
             }
-            Some(Kind::LiveWindows { .. }) => {
+            Some(Kind::LiveWindows) => {
                 if let Some(switcher) = &self.live_switcher {
                     if cancelled {
                         switcher.cancel();
                     } else {
-                        switcher.pick();
+                        switcher.end();
                     }
                 }
             }

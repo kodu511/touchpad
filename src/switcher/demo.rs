@@ -8,7 +8,8 @@
 use std::thread;
 use std::time::Duration;
 
-use super::{Switcher, cards_to_go};
+use super::Switcher;
+use super::previews::Shared;
 use crate::live_switcher;
 
 pub const ARGUMENT: &str = "switcher-demo";
@@ -35,21 +36,17 @@ pub fn run(options: &[String]) {
     });
     let switch = options.iter().any(|option| option == "switch");
     if options.iter().any(|option| option == "row") {
-        let row = live_switcher::Switcher::start(point, Default::default());
-        row.open();
-        let (mut finger, mut chosen) = (0.0, 0);
-        play(|cards| {
-            finger += f64::from(cards);
-            let cards = cards_to_go(finger - chosen as f64);
-            chosen += cards;
-            if cards != 0 {
-                row.step(cards as i32);
-            }
-        });
+        let previews = Shared::default();
+        let view_1 = Switcher::spawn_at(point, previews.clone());
+        let row = live_switcher::Switcher::start(view_1, previews, point);
+        row.prepare();
+        thread::sleep(Duration::from_millis(80));
+        row.begin();
+        play(|cards| row.add(cards));
         if switch {
-            row.pick()
+            row.end();
         } else {
-            row.cancel()
+            row.cancel();
         }
         thread::sleep(Duration::from_millis(900));
         return;

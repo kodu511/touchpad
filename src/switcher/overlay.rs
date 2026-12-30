@@ -45,6 +45,7 @@ enum Command {
 }
 
 /// Sends the slide to the thread of the overlay.
+#[derive(Clone)]
 pub struct Switcher {
     commands: Sender<Command>,
     window: isize,

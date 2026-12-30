@@ -126,6 +126,13 @@ impl Previews {
         Some(&self.0[index].picture)
     }
 
+    /// Every picture, with its window and the owner of that.
+    pub fn all(&self) -> impl Iterator<Item = (isize, (u32, u32), &Small)> {
+        self.0
+            .iter()
+            .map(|entry| (entry.window, entry.owner, &entry.picture))
+    }
+
     pub fn forget(&mut self, window: isize) {
         self.0.retain(|entry| entry.window != window);
     }
