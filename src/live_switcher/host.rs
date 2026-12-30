@@ -120,14 +120,9 @@ impl Host {
     fn run(mut self, inbox: &Receiver<Note>) {
         let mut route = Route::default();
         loop {
-            let now = Instant::now();
-            let prune = (!previews::lock(&self.previews).is_empty()).then(|| now + PRUNE);
-            let next = [route.deadline(), prune].into_iter().flatten().min();
-            let note = match next {
-                Some(at) => inbox.recv_timeout(at.saturating_duration_since(now)),
-                None => inbox.recv().map_err(|_| RecvTimeoutError::Disconnected),
-            };
-            let input = match note {
+            let prune =
+                (!previews::lock(&self.previews).is_empty()).then(|| Instant::now() + PRUNE);
+            let input = match wait(inbox, route.deadline(), prune) {
                 Ok(Note::Slide(input)) => input,
                 Ok(Note::Heard(number, say)) => match say {
                     Say::Keep { window, picture } => {
@@ -251,6 +246,23 @@ impl Host {
     }
 }
 
+/// The next note, or a timeout when `due` or `prune` has passed. A moving finger
+/// sends a note every few milliseconds, so `due` is not left to a silent spell.
+fn wait(
+    inbox: &Receiver<Note>,
+    due: Option<Instant>,
+    prune: Option<Instant>,
+) -> Result<Note, RecvTimeoutError> {
+    let now = Instant::now();
+    if due.is_some_and(|at| at <= now) {
+        return Err(RecvTimeoutError::Timeout);
+    }
+    match [due, prune].into_iter().flatten().min() {
+        Some(at) => inbox.recv_timeout(at.saturating_duration_since(now)),
+        None => inbox.recv().map_err(|_| RecvTimeoutError::Disconnected),
+    }
+}
+
 fn spawn(
     program: &PathBuf,
     point: Option<(i32, i32)>,
@@ -292,4 +304,23 @@ fn spawn(
         child,
         input,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_moving_finger_does_not_put_off_the_time_limit() {
+        let (notes, inbox) = channel();
+        notes.send(Note::Slide(Input::Add(0.1))).unwrap();
+        let passed = Some(Instant::now());
+        assert!(matches!(
+            wait(&inbox, passed, None),
+            Err(RecvTimeoutError::Timeout)
+        ));
+        // Before it has passed, the note comes first.
+        let later = Some(Instant::now() + Duration::from_secs(5));
+        assert!(matches!(wait(&inbox, later, None), Ok(Note::Slide(_))));
+    }
 }
