@@ -161,17 +161,19 @@ fn run(commands: &Receiver<Command>, show: impl Fn(f64, f64), no_track: impl Fn(
                 }
             }
             Ok(Command::Begin(full_mm)) => {
-                last_seek = None;
                 if let Target::Video(video) = &mut target {
                     video.jump();
+                    last_seek = newest(last_seek, video.jumped());
                 }
-                target = choose(&mut manager, full_mm, &show);
+                // The slide starts from there and takes over, so it is used once.
+                let last = last_seek.take();
+                target = choose(&mut manager, full_mm, last.as_ref(), &show);
             }
             Ok(Command::Move { mm, video_speed }) => match &mut target {
                 // The slide takes over from here once the video has loaded.
                 Target::Loading { full_mm, checked } => {
                     if checked.elapsed() >= RETRY_INTERVAL {
-                        target = choose(&mut manager, *full_mm, &show);
+                        target = choose(&mut manager, *full_mm, None, &show);
                     }
                 }
                 Target::Video(video) => {
@@ -283,8 +285,14 @@ fn seek_position(
     (base + delta).clamp(0.0, length)
 }
 
-/// Picks what the slide controls.
-fn choose(manager: &mut Option<Manager>, full_mm: f64, show: &impl Fn(f64, f64)) -> Target {
+/// Picks what the slide controls. `last` is where the seek or slide before it
+/// went.
+fn choose(
+    manager: &mut Option<Manager>,
+    full_mm: f64,
+    last: Option<&LastSeek>,
+    show: &impl Fn(f64, f64),
+) -> Target {
     let session = match player(manager) {
         Ok(session) => session,
         Err(_) if foreground::program().is_some_and(|p| is_browser(&p.name())) => {
@@ -296,7 +304,9 @@ fn choose(manager: &mut Option<Manager>, full_mm: f64, show: &impl Fn(f64, f64))
         Err(_) => return Target::Keys(Steps::new(STEP_MM)),
     };
     match read(&session) {
-        Ok(timeline) => {
+        Ok(mut timeline) => {
+            let track = track(&session, &timeline);
+            timeline.catch_up(last, track.as_ref(), Instant::now());
             show(timeline.position, timeline.length);
             Target::Video(Video {
                 session,
@@ -420,6 +430,12 @@ impl Timeline {
             length,
             position: (position - start).clamp(0.0, length),
         })
+    }
+
+    /// Moves to where a recent seek or slide went, which the player may not
+    /// report yet.
+    fn catch_up(&mut self, last: Option<&LastSeek>, track: Option<&Track>, now: Instant) {
+        self.position = seek_position(self.position, self.length, 0.0, last, track, now);
     }
 
     /// Moves by a share of the length. Returns whether the position changed.
@@ -630,6 +646,43 @@ mod tests {
         // A seek after the slide counts, not the slide before it.
         assert_eq!(newest(jump(80.0, 600), slide.clone()), jump(80.0, 600));
         assert_eq!(newest(jump(40.0, 0), None), jump(40.0, 0));
+    }
+
+    #[test]
+    fn a_slide_starts_where_the_last_seek_or_slide_went() {
+        let track = Track {
+            source: "player.exe".into(),
+            start: 0.0,
+            length: 100.0,
+        };
+        let other = Track {
+            source: "browser.exe".into(),
+            ..track.clone()
+        };
+        let start = Instant::now();
+        let jump = |position, ms| {
+            Some(LastSeek {
+                track: track.clone(),
+                position,
+                at: start + Duration::from_millis(ms),
+            })
+        };
+        // The player still reports 30 s.
+        let begins = |last: Option<LastSeek>, track: &Track, ms| {
+            let mut timeline = Timeline::new(0.0, 100.0, 30.0).unwrap();
+            let now = start + Duration::from_millis(ms);
+            timeline.catch_up(last.as_ref(), Some(track), now);
+            timeline.position
+        };
+        // After a seek, after a slide, and after a slide that followed a seek.
+        assert_eq!(begins(newest(jump(40.0, 0), None), &track, 300), 40.0);
+        assert_eq!(begins(newest(None, jump(70.0, 0)), &track, 300), 70.0);
+        let both = newest(jump(40.0, 0), jump(70.0, 200));
+        assert_eq!(begins(both, &track, 300), 70.0);
+        // Long after it, or on another track, the reported position counts.
+        assert_eq!(begins(jump(40.0, 0), &track, 1001), 30.0);
+        assert_eq!(begins(jump(40.0, 0), &other, 300), 30.0);
+        assert_eq!(begins(None, &track, 300), 30.0);
     }
 
     #[test]
