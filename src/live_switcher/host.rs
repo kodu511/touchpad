@@ -42,20 +42,9 @@ impl Switcher {
     /// `view_1` takes over when View 2 cannot. With a point, only the screen
     /// that has it is shown.
     pub fn start(view_1: switcher::Switcher, previews: Shared, point: Option<(i32, i32)>) -> Self {
-        let program = std::env::current_exe().unwrap_or_default();
-        Self::start_as(program, view_1, previews, point)
-    }
-
-    /// Like `start`, but runs View 2 from this program, as a test must.
-    pub fn start_as(
-        program: PathBuf,
-        view_1: switcher::Switcher,
-        previews: Shared,
-        point: Option<(i32, i32)>,
-    ) -> Self {
         let (notes, inbox) = channel();
         let host = Host {
-            program,
+            program: program(),
             point,
             previews,
             view_1,
@@ -99,6 +88,15 @@ impl Drop for Switcher {
     fn drop(&mut self) {
         let _ = self.notes.send(Note::Stop);
     }
+}
+
+/// The program that runs View 2. A test binary cannot, so tests use the app.
+pub fn program() -> PathBuf {
+    if !cfg!(test) {
+        return std::env::current_exe().unwrap_or_default();
+    }
+    let built = concat!(env!("CARGO_MANIFEST_DIR"), r"\target\release\touchpad.exe");
+    std::env::var_os("TOUCHPAD_EXE").map_or_else(|| built.into(), PathBuf::from)
 }
 
 struct Process {

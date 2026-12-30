@@ -13,3 +13,5 @@ mod wire;
 
 pub use child::{ARGUMENT, run};
 pub use host::Switcher;
+#[cfg(test)]
+pub use host::program;
