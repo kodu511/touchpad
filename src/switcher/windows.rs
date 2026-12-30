@@ -518,7 +518,6 @@ pub fn owner(window: isize) -> Option<(u32, u32)> {
 }
 
 /// The size that fits into `limit` with the same shape, but never a larger one.
-
 pub fn fit((width, height): (u32, u32), limit: (u32, u32)) -> (u32, u32) {
     let (w, h) = (f64::from(width), f64::from(height));
     let scale = (f64::from(limit.0) / w)
