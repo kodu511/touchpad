@@ -326,16 +326,9 @@ impl Painter {
             height as u32,
             pixels,
         )?;
-        let Some(front) = front else {
+        let Some([left, top, right, bottom]) = front.and_then(|front| part_of(area, front)) else {
             return Ok((behind, None));
         };
-        let left = (front.left - area.left).max(0) as u32;
-        let top = (front.top - area.top).max(0) as u32;
-        let right = (front.right - area.left).min(width) as u32;
-        let bottom = (front.bottom - area.top).min(height) as u32;
-        if right <= left || bottom <= top {
-            return Ok((behind, None));
-        }
         let bounds = D3D11_BOX {
             left,
             top,
@@ -480,6 +473,17 @@ impl Painter {
         };
         self.quad(target, &self.card, texture, &settings);
     }
+}
+
+/// The left, top, right and bottom of the part of a screen that a window covers,
+/// in the screen's pixels. `None` if it covers none.
+fn part_of(area: RECT, window: RECT) -> Option<[u32; 4]> {
+    let (width, height) = (area.right - area.left, area.bottom - area.top);
+    let left = (window.left - area.left).max(0) as u32;
+    let top = (window.top - area.top).max(0) as u32;
+    let right = (window.right - area.left).clamp(0, width) as u32;
+    let bottom = (window.bottom - area.top).clamp(0, height) as u32;
+    (right > left && bottom > top).then_some([left, top, right, bottom])
 }
 
 fn upload(
@@ -798,6 +802,38 @@ impl Drop for Target {
     fn drop(&mut self) {
         unsafe {
             let _ = DestroyWindow(self.window);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rect(left: i32, top: i32, right: i32, bottom: i32) -> RECT {
+        RECT {
+            left,
+            top,
+            right,
+            bottom,
+        }
+    }
+
+    #[test]
+    fn a_window_beside_the_screen_covers_no_part_of_it() {
+        let screen = rect(2560, -404, 5120, 1196);
+        let whole = Some([0, 0, 2560, 1600]);
+        assert_eq!(part_of(screen, screen), whole);
+        // A window can reach a pixel past the screen and still count as on it.
+        assert_eq!(part_of(screen, rect(2559, -405, 5121, 1197)), whole);
+        // A window without width or height, a pixel off the screen, is nowhere
+        // on it.
+        for window in [
+            rect(2559, 0, 2559, 100),
+            rect(3000, -405, 3100, -405),
+            rect(2559, -405, 2559, -405),
+        ] {
+            assert_eq!(part_of(screen, window), None, "{window:?}");
         }
     }
 }
