@@ -19,7 +19,7 @@ use super::child::ARGUMENT;
 use super::job::Job;
 use super::route::{Effect, Input, One, Route};
 use super::wire::{Ask, Kept, Say};
-use crate::switcher::previews::{self, Shared};
+use crate::switcher::previews::{self, Previews, Shared};
 use crate::switcher::{self, windows as open};
 
 /// How often closed windows leave the kept pictures, while there are some.
@@ -153,7 +153,7 @@ impl Host {
                     Input::Gone
                 }
                 Err(RecvTimeoutError::Timeout) => {
-                    previews::lock(&self.previews).prune(open::owner);
+                    previews::lock(&self.previews).prune(open::owner, open::can_capture);
                     Input::Tick
                 }
                 Ok(Note::Stop) => {
@@ -218,17 +218,13 @@ impl Host {
         }
     }
 
-    /// The kept pictures of minimized windows, which View 2 cannot take itself.
     fn kept(&self) -> Vec<Kept> {
-        previews::lock(&self.previews)
-            .all()
-            .filter(|&(window, ..)| unsafe { IsIconic(HWND(window as _)) }.as_bool())
-            .map(|(window, owner, picture)| Kept {
-                window,
-                owner,
-                picture: picture.clone(),
-            })
-            .collect()
+        to_send(
+            &mut previews::lock(&self.previews),
+            open::owner,
+            open::can_capture,
+            |window| unsafe { IsIconic(HWND(window as _)) }.as_bool(),
+        )
     }
 
     /// Closing its input is how the process learns to end.
@@ -255,6 +251,26 @@ impl Host {
             let _ = process.child.wait();
         }
     }
+}
+
+/// The kept pictures of minimized windows, which View 2 cannot take itself.
+/// Closed windows and those that block capture leave the store first.
+fn to_send(
+    previews: &mut Previews,
+    owner: impl Fn(isize) -> Option<(u32, u32)>,
+    capturable: impl Fn(isize) -> bool,
+    minimized: impl Fn(isize) -> bool,
+) -> Vec<Kept> {
+    previews.prune(owner, capturable);
+    previews
+        .all()
+        .filter(|&(window, ..)| minimized(window))
+        .map(|(window, owner, picture)| Kept {
+            window,
+            owner,
+            picture: picture.clone(),
+        })
+        .collect()
 }
 
 /// The next note, or a timeout when `due` or `prune` has passed. A moving finger
@@ -338,6 +354,37 @@ fn tie(child: &Child) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::switcher::previews::Small;
+
+    fn small() -> Small {
+        Small {
+            width: 1,
+            height: 1,
+            bgr: vec![1, 2, 3],
+        }
+    }
+
+    #[test]
+    fn a_window_that_blocks_capture_sends_no_picture_and_keeps_none() {
+        let owner = Some((12, 14));
+        let mut previews = Previews::default();
+        for window in [1, 2, 3, 4] {
+            previews.keep(window, owner, true, small());
+        }
+        // The second window blocks capture now, the third closed and another
+        // got its handle, and only the fourth is not minimized.
+        let owner_now = |window| if window == 3 { Some((5, 6)) } else { owner };
+        let sent = |previews: &mut Previews, capturable: &dyn Fn(isize) -> bool| {
+            to_send(previews, owner_now, capturable, |window| window != 4)
+                .iter()
+                .map(|kept| kept.window)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(sent(&mut previews, &|window| window != 2), [1]);
+        // With the protection switched off, the old picture does not come back.
+        assert_eq!(sent(&mut previews, &|_| true), [1]);
+        assert_eq!(previews.all().count(), 2);
+    }
 
     #[test]
     fn a_moving_finger_does_not_put_off_the_time_limit() {

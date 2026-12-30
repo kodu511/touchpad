@@ -137,10 +137,15 @@ impl Previews {
         self.0.retain(|entry| entry.window != window);
     }
 
-    /// Drops the pictures of windows that are closed.
-    pub fn prune(&mut self, owner: impl Fn(isize) -> Option<(u32, u32)>) {
+    /// Drops the pictures of windows that are closed or block capture, so that
+    /// none comes back if the protection is switched off again.
+    pub fn prune(
+        &mut self,
+        owner: impl Fn(isize) -> Option<(u32, u32)>,
+        capturable: impl Fn(isize) -> bool,
+    ) {
         self.0
-            .retain(|entry| owner(entry.window) == Some(entry.owner));
+            .retain(|entry| owner(entry.window) == Some(entry.owner) && capturable(entry.window));
     }
 
     pub fn clear(&mut self) {
@@ -245,7 +250,7 @@ mod tests {
         let mut previews = Previews::default();
         previews.keep(1, OWNER, true, small(1));
         previews.keep(2, OWNER, true, small(2));
-        previews.prune(|window| OWNER.filter(|_| window == 2));
+        previews.prune(|window| OWNER.filter(|_| window == 2), |_| true);
         assert!(previews.get(1, OWNER, true).is_none());
         assert!(previews.get(2, OWNER, true).is_some());
         // Windows gave the handle to another window.

@@ -376,7 +376,7 @@ impl Overlay {
     fn on_window_message(&mut self, message: &MSG) {
         if message.message == WM_TIMER && message.wParam.0 == PREVIEW_TIMER {
             let mut previews = previews::lock(&self.previews);
-            previews.prune(open::owner);
+            previews.prune(open::owner, open::can_capture);
             if previews.is_empty() {
                 let _ = unsafe { KillTimer(Some(self.window), PREVIEW_TIMER) };
             }
@@ -483,6 +483,8 @@ impl Overlay {
         if windows.is_empty() {
             return Ok(());
         }
+        // Before any picture is shown, those of windows that block capture go.
+        previews::lock(&self.previews).prune(open::owner, open::can_capture);
         let blocked = open::Blocked::new(&windows, open::can_capture);
         let renderer = self
             .renderer

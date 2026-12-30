@@ -536,6 +536,11 @@ impl Blocked {
     pub fn has(&self, index: usize) -> bool {
         self.0.get(index) == Some(&true)
     }
+
+    /// Every window that blocks it, by its place in the list.
+    pub fn all(&self) -> impl Iterator<Item = usize> {
+        (0..self.0.len()).filter(|&index| self.has(index))
+    }
 }
 
 /// The process and the thread that own a window, which tell windows apart when
@@ -844,6 +849,7 @@ mod tests {
         assert_eq!(blocked.newly(&windows, |window| window == 1), [1]);
         assert!(blocked.newly(&windows, |_| true).is_empty());
         assert!(!blocked.has(0) && blocked.has(1) && blocked.has(2));
+        assert_eq!(blocked.all().collect::<Vec<_>>(), [1, 2]);
     }
 
     #[test]

@@ -259,6 +259,11 @@ pub(super) fn show(
         return Ok(());
     }
     let mut blocked = open::Blocked::new(&windows, open::can_capture);
+    // The app's pictures of these go too, also if one started to block capture
+    // after the app sent what it kept.
+    for i in blocked.all() {
+        say(Say::Forget(windows[i].handle));
+    }
     // Set once a window that may be in the picture of the screen blocks capture.
     let mut screen_hidden = false;
     let screen = monitor.area;
