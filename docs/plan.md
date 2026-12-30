@@ -33,7 +33,7 @@ Every tap starts off, so an update changes nothing until the user chooses an act
 
 ## Tap rules
 
-1. A tap is one finger that lifts within 250 ms and moves less than 2 mm. The pad is not pressed down. A corner touch starting within 2 mm of the rim allows less than 4 mm of movement. A slide cancels tap and hold recognition for that touch.
+1. A tap is one finger that lifts within 250 ms and moves less than 2 mm. The pad is not pressed down. A corner touch starting within 2 mm of the rim allows less than 4 mm of movement. A slide cancels tap and hold recognition for that touch, and a click already blocked for it still happens.
 2. A corner tap zone extends 12 mm inward from the top or bottom edge and uses that corner's configured horizontal width (6–30 mm, default 12 mm). Outside a corner, the top or bottom edge takes precedence over the sides within the 12 mm tap zones. The zone does not depend on the width of the slide strip, and works when the slide is off.
 3. A corner decides even if it is off. Its taps then click, and do not go to an edge.
 4. Edge taps can mute, play or pause, change tracks, press a keyboard shortcut, or do nothing. Corner taps, double taps, and holds have independent assignments and can also seek forward or backward by 1–60 seconds (default 10), in addition to those actions.

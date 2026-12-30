@@ -380,10 +380,13 @@ impl Taps {
 
     /// A slide owns this touch, even inside the larger rim tolerance.
     pub fn slide_started(&mut self) {
-        if let Some(touch) = &mut self.touch {
-            touch.candidate = None;
-        }
         self.finish_single();
+        let candidate = self.touch.as_mut().and_then(|t| t.candidate.take());
+        // With no tap to replace it, a click blocked for this touch is given
+        // back. One of a tap before was replaced by that tap.
+        if let Some(button) = candidate.and_then(|c| c.claimed.filter(|_| !c.older)) {
+            self.ready.push_back(Single::Click(button));
+        }
     }
 
     fn finish_single(&mut self) {
@@ -980,6 +983,27 @@ mod tests {
             assert_eq!(run.finger(ms, (1.0, 4.0)), None);
         }
         assert_eq!(run.lift(750), None);
+    }
+
+    #[test]
+    fn a_slide_gives_back_the_click_blocked_for_its_touch() {
+        let mut run = Run::new();
+        run.finger(0, LEFT);
+        assert!(run.press(90));
+        run.taps.slide_started();
+        let click = Some(Single::Click(Button::Left));
+        assert_eq!(run.taps.pending_single(None, true), click);
+        assert_eq!(run.taps.pending_single(None, true), None);
+        assert!(run.release());
+        assert_eq!(run.lift(200), None);
+        assert!(!run.press(210));
+        // A click of the tap before, which ran its action, stays blocked.
+        let mut run = Run::new();
+        run.tap(0, LEFT);
+        run.finger(120, LEFT);
+        assert!(run.press(155));
+        run.taps.slide_started();
+        assert_eq!(run.taps.pending_single(None, true), None);
     }
 
     #[test]
