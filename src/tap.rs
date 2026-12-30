@@ -86,8 +86,6 @@ struct Candidate {
     spot: Spot,
     /// Its click was blocked before the lift, so its action has to run.
     claimed: Option<Button>,
-    /// The click it claimed is that of a tap before, so its own is to come.
-    older: bool,
     hold: bool,
     hold_only: bool,
     double: bool,
@@ -283,7 +281,6 @@ impl Taps {
                         },
                         spot,
                         claimed: None,
-                        older: false,
                         hold_only: matches!(spot, Spot::Corner(c) if self.hold_only[c as usize]),
                         hold: matches!(spot, Spot::Corner(c) if self.holds[c as usize]),
                         double: matches!(spot, Spot::Corner(c) if self.doubles[c as usize]),
@@ -319,15 +316,12 @@ impl Taps {
             .last
             .filter(|t| now.duration_since(t.lifted) <= CLICK_WAIT)
             .map_or(0, |t| t.clicks);
-        self.last = tap.map(|c| {
-            let claimed = c.claimed.filter(|_| !c.older);
-            Tap {
-                spot: c.spot,
-                replay: false,
-                lifted: now,
-                claimed,
-                clicks: before.saturating_add(u8::from(claimed.is_none())),
-            }
+        self.last = tap.map(|c| Tap {
+            spot: c.spot,
+            replay: false,
+            lifted: now,
+            claimed: c.claimed,
+            clicks: before.saturating_add(u8::from(c.claimed.is_none())),
         });
         let Some(tap) = tap else {
             self.finish_single();
@@ -382,9 +376,8 @@ impl Taps {
     pub fn slide_started(&mut self) {
         self.finish_single();
         let candidate = self.touch.as_mut().and_then(|t| t.candidate.take());
-        // With no tap to replace it, a click blocked for this touch is given
-        // back. One of a tap before was replaced by that tap.
-        if let Some(button) = candidate.and_then(|c| c.claimed.filter(|_| !c.older)) {
+        // With no tap to replace it, a click blocked for this touch is given back.
+        if let Some(button) = candidate.and_then(|c| c.claimed) {
             self.ready.push_back(Single::Click(button));
         }
     }
@@ -464,16 +457,16 @@ impl Taps {
             return false;
         }
         // Clicks come in the order of their taps, so a tap before that still
-        // waits gets this one, and the finger holds it until its own comes.
-        let older = self.claim_last(button, now);
-        let candidate = self.touch.as_mut().and_then(|t| t.candidate.as_mut());
-        match candidate {
-            Some(c) if c.claimed.is_none() || (c.older && !older) => {
-                c.claimed = Some(button);
-                c.older = older;
+        // waits gets this one.
+        if self.claim_last(button, now) {
+            return true;
+        }
+        match self.touch.as_mut().and_then(|t| t.candidate.as_mut()) {
+            Some(candidate) if candidate.claimed.is_none() => {
+                candidate.claimed = Some(button);
                 true
             }
-            _ => older,
+            _ => false,
         }
     }
 
@@ -1337,6 +1330,47 @@ mod tests {
             assert_eq!(run.taps.pending_single(None, true), None);
             assert!(!run.press(lift + 50), "{lift} {own}");
         }
+    }
+
+    /// The finger that is down when the click of the tap before arrives did not
+    /// tap yet, so moving on, waiting or a key still end its tap.
+    #[test]
+    fn a_click_of_the_tap_before_does_not_make_the_next_touch_a_tap() {
+        let start = |place| {
+            let mut run = Run::new();
+            run.taps.doubles[0] = true;
+            run.taps.double_only[0] = true;
+            run.finger(0, place);
+            run.lift(80);
+            run.finger(110, place);
+            assert!(run.press(145));
+            assert!(run.release());
+            run
+        };
+        // The finger moves the cursor away from the edge.
+        let mut run = start(LEFT);
+        run.finger(160, (23.0, 36.0));
+        assert!(!run.press(400), "a separate mouse");
+        assert!(!run.release());
+        assert_eq!(run.lift(600), None);
+        assert!(!run.press(650));
+        // It rests for longer than a tap.
+        let mut run = start(LEFT);
+        run.finger(500, LEFT);
+        assert_eq!(run.lift(600), None);
+        assert!(!run.press(650));
+        // A key comes while it is down.
+        let mut run = start(LEFT);
+        run.key(160);
+        assert_eq!(run.lift(200), None);
+        // From a corner with only a double tap, the first tap gets its click back.
+        let mut run = start((3.0, 3.0));
+        run.finger(160, (23.0, 23.0));
+        assert_eq!(run.lift(300), None);
+        let click = Some(Single::Click(Button::Left));
+        assert_eq!(run.taps.pending_single(None, true), click);
+        assert_eq!(run.taps.pending_single(None, true), None);
+        assert!(!run.press(350));
     }
 
     /// The first two taps are a pair, and the third one waits for its own.
