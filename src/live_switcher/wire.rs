@@ -35,8 +35,8 @@ pub enum Say {
     Failed(u32),
     /// The switcher of this gesture left the screen.
     Closed(u32),
-    /// A newer picture of a window.
-    Keep { window: isize, picture: Small },
+    /// A newer picture of a window, with who owned it when it was taken.
+    Keep(Kept),
     /// The window blocks capture now.
     Forget(isize),
 }
@@ -50,10 +50,7 @@ impl Ask {
                 number(&mut bytes, *gesture);
                 number(&mut bytes, kept.len() as u32);
                 for kept in kept {
-                    handle(&mut bytes, kept.window);
-                    number(&mut bytes, kept.owner.0);
-                    number(&mut bytes, kept.owner.1);
-                    picture(&mut bytes, &kept.picture);
+                    write_kept(&mut bytes, kept);
                 }
             }
             Self::Step(cards) => {
@@ -75,13 +72,7 @@ impl Ask {
             1 => {
                 let gesture = read_number(from)?;
                 let kept = (0..read_number(from)?)
-                    .map(|_| {
-                        Ok(Kept {
-                            window: read_handle(from)?,
-                            owner: (read_number(from)?, read_number(from)?),
-                            picture: read_picture(from)?,
-                        })
-                    })
+                    .map(|_| read_kept(from))
                     .collect::<io::Result<_>>()?;
                 Self::Open { gesture, kept }
             }
@@ -109,13 +100,9 @@ impl Say {
                 bytes.push(3);
                 number(&mut bytes, *gesture);
             }
-            Self::Keep {
-                window,
-                picture: small,
-            } => {
+            Self::Keep(kept) => {
                 bytes.push(4);
-                handle(&mut bytes, *window);
-                picture(&mut bytes, small);
+                write_kept(&mut bytes, kept);
             }
             Self::Forget(window) => {
                 bytes.push(5);
@@ -134,10 +121,7 @@ impl Say {
             1 => Self::Shown(read_number(from)?),
             2 => Self::Failed(read_number(from)?),
             3 => Self::Closed(read_number(from)?),
-            4 => Self::Keep {
-                window: read_handle(from)?,
-                picture: read_picture(from)?,
-            },
+            4 => Self::Keep(read_kept(from)?),
             5 => Self::Forget(read_handle(from)?),
             _ => return Err(io::ErrorKind::InvalidData.into()),
         }))
@@ -152,10 +136,13 @@ fn handle(bytes: &mut Vec<u8>, window: isize) {
     bytes.extend((window as i64).to_le_bytes());
 }
 
-fn picture(bytes: &mut Vec<u8>, small: &Small) {
-    number(bytes, small.width);
-    number(bytes, small.height);
-    bytes.extend(&small.bgr);
+fn write_kept(bytes: &mut Vec<u8>, kept: &Kept) {
+    handle(bytes, kept.window);
+    number(bytes, kept.owner.0);
+    number(bytes, kept.owner.1);
+    number(bytes, kept.picture.width);
+    number(bytes, kept.picture.height);
+    bytes.extend(&kept.picture.bgr);
 }
 
 fn read_kind(from: &mut impl Read) -> io::Result<Option<u8>> {
@@ -182,6 +169,14 @@ fn read_number(from: &mut impl Read) -> io::Result<u32> {
 
 fn read_handle(from: &mut impl Read) -> io::Result<isize> {
     read_array(from).map(|bytes| i64::from_le_bytes(bytes) as isize)
+}
+
+fn read_kept(from: &mut impl Read) -> io::Result<Kept> {
+    Ok(Kept {
+        window: read_handle(from)?,
+        owner: (read_number(from)?, read_number(from)?),
+        picture: read_picture(from)?,
+    })
 }
 
 fn read_picture(from: &mut impl Read) -> io::Result<Small> {
@@ -232,10 +227,11 @@ mod tests {
             Say::Shown(1),
             Say::Failed(2),
             Say::Closed(3),
-            Say::Keep {
+            Say::Keep(Kept {
                 window: 9,
+                owner: (56, 78),
                 picture: small(),
-            },
+            }),
             Say::Forget(9),
         ];
         let mut bytes = Vec::new();
@@ -257,6 +253,8 @@ mod tests {
         // A picture larger than any that is kept is not read into memory.
         let mut large = vec![4];
         handle(&mut large, 1);
+        number(&mut large, 2);
+        number(&mut large, 3);
         number(&mut large, u32::MAX);
         number(&mut large, u32::MAX);
         assert!(Say::read(&mut large.as_slice()).is_err());

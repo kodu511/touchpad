@@ -26,7 +26,7 @@ use super::live::Live;
 use super::motion::{
     self, Corners, Place, Row, arrange, card_size, mix, mix_corners, rectangle, settle,
 };
-use super::wire::{Ask, Say};
+use super::wire::{Ask, Kept, Say};
 use crate::switcher::{
     self,
     previews::{self, Shared, Small},
@@ -90,13 +90,13 @@ struct Item {
     /// The icon and the name of the window.
     title: Option<Texture>,
     /// A small copy of a new picture, to keep for when the window is minimized.
-    keep: Option<Small>,
+    keep: Option<Kept>,
 }
 
 enum Found {
     Icon(Picture),
     Title(Picture),
-    Photo(Picture, Option<Small>),
+    Photo(Picture, Option<Kept>),
 }
 
 /// How long the camera's shutter stays open. Longer gives more blur.
@@ -160,6 +160,9 @@ fn gather(windows: &[Window], scale: f32, screen: (u32, u32)) -> Gathering {
                 let Some(window) = windows.get(i) else {
                     return;
                 };
+                // Read before the picture is taken, so a handle that changes hands
+                // meanwhile does not match either.
+                let owner = open::owner(window.handle);
                 let photo = open::picture(window, screen, |width, height, pixels| {
                     let pixels: Vec<u8> = pixels
                         .iter()
@@ -173,10 +176,15 @@ fn gather(windows: &[Window], scale: f32, screen: (u32, u32)) -> Gathering {
                     };
                     (photo, small)
                 });
-                if let Some((photo, small)) = photo
-                    && send.send((i, Found::Photo(photo, small))).is_err()
-                {
-                    return; // the switcher closed
+                if let Some((photo, small)) = photo {
+                    let kept = small.zip(owner).map(|(picture, owner)| Kept {
+                        window: window.handle,
+                        owner,
+                        picture,
+                    });
+                    if send.send((i, Found::Photo(photo, kept))).is_err() {
+                        return; // the switcher closed
+                    }
                 }
             }
         });
@@ -394,8 +402,8 @@ pub(super) fn show(
                 Found::Title(p) => item.title = painter.upload(&p).ok(),
                 // It was taken before its window blocked capture.
                 Found::Photo(..) if blocked.has(i) => {}
-                Found::Photo(p, small) => {
-                    item.keep = small;
+                Found::Photo(p, kept) => {
+                    item.keep = kept;
                     // The first card already shows the screen, or live frames.
                     if i != 0 || (!has_first && live_frames == 0) {
                         let first = item.picture.is_none();
@@ -510,11 +518,8 @@ pub(super) fn show(
         items.iter().filter(|i| i.icon.is_some()).count(),
         items.iter().filter(|i| i.title.is_some()).count(),
     );
-    for item in items {
-        if let Some(picture) = item.keep {
-            let window = item.window.handle;
-            say(Say::Keep { window, picture });
-        }
+    for kept in items.into_iter().filter_map(|item| item.keep) {
+        say(Say::Keep(kept));
     }
     drop(target);
     if restart {

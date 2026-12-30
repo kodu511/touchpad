@@ -130,9 +130,11 @@ impl Host {
                 Ok(Note::Slide(input)) => input,
                 Ok(Note::Heard(number, say)) => match say {
                     // The store was cleared, so nothing from View 2 goes in.
-                    Say::Keep { .. } if left => continue,
-                    Say::Keep { window, picture } => {
-                        previews::keep(&self.previews, window, Some(picture));
+                    Say::Keep(_) if left => continue,
+                    Say::Keep(kept) => {
+                        let owner = open::owner(kept.window);
+                        let capturable = open::can_capture(kept.window);
+                        keep_taken(&mut previews::lock(&self.previews), kept, owner, capturable);
                         continue;
                     }
                     Say::Forget(window) => {
@@ -253,6 +255,13 @@ impl Host {
     }
 }
 
+/// Keeps a picture that View 2 took, if its window is still the one in it.
+fn keep_taken(previews: &mut Previews, kept: Kept, owner: Option<(u32, u32)>, capturable: bool) {
+    if owner == Some(kept.owner) {
+        previews.keep(kept.window, owner, capturable, kept.picture);
+    }
+}
+
 /// The kept pictures of minimized windows, which View 2 cannot take itself.
 /// Closed windows and those that block capture leave the store first.
 fn to_send(
@@ -362,6 +371,23 @@ mod tests {
             height: 1,
             bgr: vec![1, 2, 3],
         }
+    }
+
+    #[test]
+    fn a_picture_of_a_window_whose_handle_went_to_another_is_not_kept() {
+        let mut previews = Previews::default();
+        let taken = |window| Kept {
+            window,
+            owner: (12, 14),
+            picture: small(),
+        };
+        keep_taken(&mut previews, taken(1), Some((12, 14)), true);
+        // The window closed after its picture was taken, and Windows gave the
+        // handle to another one.
+        keep_taken(&mut previews, taken(2), Some((5, 6)), true);
+        keep_taken(&mut previews, taken(3), None, true);
+        let kept: Vec<_> = previews.all().map(|(window, ..)| window).collect();
+        assert_eq!(kept, [1]);
     }
 
     #[test]
