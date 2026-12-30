@@ -63,7 +63,7 @@ Choose Windows for an edge in settings to switch between open windows.
 The switcher has two views. In General, click **Window switcher** to change between them.
 
 - View 1 is the default. It shows the windows as a deck of cards.
-- View 2 shows them as a row over the blurred desktop, drawn on the graphics card. It takes about 150 MB of memory while it is open and gives it back 5 seconds after its last use. If the graphics card cannot show it, View 1 takes its place.
+- View 2 shows them as a row over the blurred desktop, drawn on the graphics card. It takes 100 to 150 MB of memory while it is open and gives it back 5 seconds after its last use. If the graphics card cannot show it, View 1 takes its place.
 
 Both work the same way.
 

@@ -123,12 +123,12 @@ Measured on 2026-12-30 with the memory audit in `bench.rs`, on a 2560 by 1600 sc
 
 | State | Private working set | Private bytes |
 | --- | --- | --- |
-| View 1 open | 12.6 to 13.9 MB | 15.7 to 15.9 MB |
+| View 1 open | 12.0 to 13.9 MB | 15.6 to 15.9 MB |
 | View 2 open, the app | 5.3 to 6.2 MB | 6.9 to 8.5 MB |
-| View 2 open, its process | 141 to 146 MB | 155 to 161 MB |
-| Idle after View 2, its process ended | 6.2 MB | 7.7 MB |
+| View 2 open, its process | 137 to 146 MB | 151 to 161 MB |
+| Idle after View 2, its process ended | 5.8 to 6.2 MB | 7.5 to 7.7 MB |
 
-With a smaller window in front, View 1 took 11 to 12 MB and the process of View 2 took about 120 MB.
+With a 1600 by 1000 window in front, View 1 took up to 12.3 MB and the process of View 2 about 106 MB (15 and 120 MB of private bytes).
 
 In an early check, five laptop brightness calls took 8 to 29 ms each, so the 30 ms limit has little room. Stage 1 will time more calls and try a faster method if needed.
 
