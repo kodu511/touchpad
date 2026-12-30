@@ -15,7 +15,7 @@ use crate::level::Slider;
 use crate::live_switcher;
 use crate::media::Media;
 use crate::switcher::Switcher;
-use crate::switcher::previews::{self, Shared};
+use crate::switcher::previews::Shared;
 use crate::volume::Volume;
 
 /// How far the finger moves for each key press or wheel notch.
@@ -46,6 +46,8 @@ pub struct Actions {
     /// View 2, once a slide needs it. It gives the slide to View 1 if it cannot
     /// show it.
     live_switcher: Option<live_switcher::Switcher>,
+    /// View 1 is chosen, so View 2 goes as soon as no slide runs.
+    view_1_chosen: bool,
     /// The small pictures that both views keep.
     previews: Shared,
     bar: Bar,
@@ -106,6 +108,7 @@ impl Actions {
             ),
             switcher: Switcher::spawn(previews.clone()),
             live_switcher: None,
+            view_1_chosen: false,
             previews,
             bar,
             slide: None,
@@ -117,10 +120,10 @@ impl Actions {
         if !needs_switcher(config, edges) {
             return;
         }
-        if config.live_switcher {
-            self.live_switcher().prepare();
-        } else {
+        if !config.live_switcher {
             self.switcher.prepare();
+        } else if !self.view_1_chosen {
+            self.live_switcher().prepare();
         }
     }
 
@@ -134,10 +137,17 @@ impl Actions {
         })
     }
 
-    /// Releases View 2 and the kept pictures when View 1 is chosen again.
-    pub fn leave_view_2(&mut self) {
-        if self.live_switcher.take().is_some() {
-            previews::lock(&self.previews).clear();
+    /// Takes note of the view that the settings file names. Choosing View 1
+    /// releases View 2 and the kept pictures.
+    pub fn choose_view(&mut self, live_switcher: bool) {
+        self.view_1_chosen = !live_switcher;
+        self.release_view_2();
+    }
+
+    /// A slide ends in the view it began in, so View 2 stays while one runs.
+    fn release_view_2(&mut self) {
+        if self.view_1_chosen && self.slide.is_none() {
+            self.live_switcher = None;
         }
     }
 
@@ -330,6 +340,7 @@ impl Actions {
             }
             _ => {}
         }
+        self.release_view_2();
     }
 }
 
@@ -475,6 +486,26 @@ mod tests {
         assert_eq!(screens(Screen::External, true), (false, true));
         assert_eq!(screens(Screen::Both, true), (true, true));
         assert_eq!(screens(Screen::Both, false), (false, true));
+    }
+
+    #[test]
+    fn view_2_stays_until_the_slide_in_it_ends() {
+        let mut actions = Actions::new();
+        // Its thread starts, but no process until a slide asks for one.
+        actions.live_switcher();
+        actions.slide = Some(Slide {
+            kind: Kind::LiveWindows,
+            scale: 1.0,
+            full_mm: 1.0,
+        });
+        // The settings file now says View 1.
+        actions.choose_view(false);
+        assert!(
+            actions.live_switcher.is_some(),
+            "the slide has to end there"
+        );
+        actions.end();
+        assert!(actions.live_switcher.is_none());
     }
 
     #[test]

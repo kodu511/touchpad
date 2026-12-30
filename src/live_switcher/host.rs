@@ -33,7 +33,8 @@ enum Note {
     Stop,
 }
 
-/// Sends the slide to View 2. Dropping it ends the process.
+/// Sends the slide to View 2. Dropping it ends the process, after View 2 has
+/// brought a picked window forward.
 pub struct Switcher {
     notes: Sender<Note>,
 }
@@ -119,12 +120,15 @@ struct Host {
 impl Host {
     fn run(mut self, inbox: &Receiver<Note>) {
         let mut route = Route::default();
-        loop {
+        let mut left = false;
+        while !route.ended() {
             let prune =
                 (!previews::lock(&self.previews).is_empty()).then(|| Instant::now() + PRUNE);
             let input = match wait(inbox, route.deadline(), prune) {
                 Ok(Note::Slide(input)) => input,
                 Ok(Note::Heard(number, say)) => match say {
+                    // The store was cleared, so nothing from View 2 goes in.
+                    Say::Keep { .. } if left => continue,
                     Say::Keep { window, picture } => {
                         previews::keep(&self.previews, window, Some(picture));
                         continue;
@@ -150,7 +154,12 @@ impl Host {
                     previews::lock(&self.previews).prune(open::owner);
                     Input::Tick
                 }
-                Ok(Note::Stop) | Err(RecvTimeoutError::Disconnected) => break,
+                Ok(Note::Stop) => {
+                    left = true;
+                    previews::lock(&self.previews).clear();
+                    Input::Stop
+                }
+                Err(RecvTimeoutError::Disconnected) => break,
             };
             let mut effects = route.on(input, Instant::now());
             while !effects.is_empty() {

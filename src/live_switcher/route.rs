@@ -29,6 +29,8 @@ pub enum Input {
     Gone,
     /// The time from `deadline` may have come.
     Tick,
+    /// The app is done with View 2.
+    Stop,
 }
 
 /// What to do about it.
@@ -83,9 +85,15 @@ pub struct Route {
     gesture: Option<Gesture>,
     /// View 1 has the slide, because View 2 could not show it.
     fallen_back: bool,
+    stopping: bool,
 }
 
 impl Route {
+    /// Whether nothing is left to do after `Stop`.
+    pub fn ended(&self) -> bool {
+        self.stopping && self.gesture.is_none() && !self.running
+    }
+
     /// When to send `Tick`.
     pub fn deadline(&self) -> Option<Instant> {
         match &self.gesture {
@@ -165,6 +173,27 @@ impl Route {
                     }
                 }
             }
+            Input::Stop => {
+                self.stopping = true;
+                // View 1 would keep the deck on the screen for a lift that
+                // cannot reach it any more.
+                if std::mem::take(&mut self.fallen_back) {
+                    effects.push(Effect::One(One::Cancel));
+                }
+                // View 2 still has to bring a picked window forward.
+                let picking = self
+                    .gesture
+                    .as_ref()
+                    .is_some_and(|g| matches!(g.lifted, Some((Lift::Pick, _))));
+                if !picking {
+                    self.gesture = None;
+                    self.stop(&mut effects);
+                }
+            }
+        }
+        if self.stopping && self.gesture.is_none() && self.running {
+            self.running = false;
+            effects.push(Effect::Quit);
         }
         effects
     }
@@ -356,6 +385,37 @@ mod tests {
         all(&mut route, &[Input::Shown(3), Input::End], now);
         assert_eq!(route.deadline(), Some(now + CLOSE_LIMIT));
         assert_eq!(route.on(Input::Tick, now + CLOSE_LIMIT), [Effect::Kill]);
+    }
+
+    #[test]
+    fn a_host_that_stops_cancels_the_gesture_it_gave_view_1() {
+        let (mut route, now) = (Route::default(), Instant::now());
+        all(
+            &mut route,
+            &[Input::Begin, Input::Add(1.0), Input::Failed(1)],
+            now,
+        );
+        assert_eq!(route.on(Input::Stop, now), one([One::Cancel]));
+        assert!(route.ended());
+    }
+
+    #[test]
+    fn a_host_that_stops_takes_view_2_off_the_screen_but_lets_a_pick_finish() {
+        let (mut route, now) = (Route::default(), Instant::now());
+        all(&mut route, &[Input::Begin, Input::Shown(1)], now);
+        assert_eq!(route.on(Input::Stop, now), [Effect::Kill]);
+        assert!(route.ended());
+
+        let mut route = Route::default();
+        all(
+            &mut route,
+            &[Input::Begin, Input::Shown(1), Input::End],
+            now,
+        );
+        assert_eq!(route.on(Input::Stop, now), []);
+        assert!(!route.ended());
+        assert_eq!(route.on(Input::Closed(1), now), [Effect::Quit]);
+        assert!(route.ended());
     }
 
     #[test]
